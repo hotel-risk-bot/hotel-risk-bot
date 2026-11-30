@@ -203,6 +203,13 @@ check(any(n.startswith("Subjectivities: left off 10 items (surplus lines license
 check(sr.general_rule(SL_LICENSEE) == "surplus lines licensee warranty", "Stefan's exact wording")
 check(all(sr.general_rule(v) == "quotes valid for 30 days" for v in VALID_30), "validity rewordings")
 check(not any(sr.general_rule(k) for k in GEN_KEEP + OTHER_UMB + STARR_KEEP + ALTA_KEEP), "real items kept")
+# Nov 30 2026 (RR Bensalem): the wholesaler's brokerage-agreement condition names the wholesaler
+check(sr.general_rule("The attached quotation may not be bound without a fully executed CRC brokerage agreement.")
+      == "wholesaler brokerage agreement", "wholesaler brokerage agreement left off")
+check(sr.general_rule("If insured is located outside your resident state, you must hold appropriate non-resident "
+                       "license prior to binding.") == "broker non-resident license", "broker licensing note left off")
+check(not sr.general_rule("Signed management agreement between the owner and the operator prior to binding."),
+      "an agreement that is the client's to supply is kept")
 snap = copy.deepcopy(g["coverages"])
 check(sr.run_subjectivity_rules(g) == [] and g["coverages"] == snap, "general rules idempotent")
 

@@ -89,6 +89,16 @@ _GENERAL_REMOVE = (
      and (re.search(r"\b(?:quotes?|quotations?|quoted|indications?|proposals?|offers?|terms|pricing)\b"
                     r".{0,80}?\b(?:valid|good|open|expire[sd]?)\b.{0,40}?" + _THIRTY_DAYS, t)
           or re.match(r"valid (?:for )?(?:a period of )?" + _THIRTY_DAYS, t))),
+    # The wholesaler's own condition on the retail broker, and it names the wholesaler
+    # ("The attached quotation may not be bound without a fully executed CRC brokerage
+    # agreement."). Never client-facing (Nov 30 2026, RR Bensalem).
+    ("wholesaler brokerage agreement",
+     lambda t: re.search(r"\bbrokerage agreement\b", t)
+     and re.search(r"fully executed|may not be bound|cannot be bound|prior to bind|before bind|required to bind", t)),
+    # The wholesaler's licensing note to the retail broker ("If insured is located outside your
+    # resident state, you must hold appropriate non-resident license prior to binding.").
+    ("broker non-resident license",
+     lambda t: re.search(r"\bnon[\s-]?resident licen[sc]e", t) and re.search(r"\byou(?:r)?\b|broker|agent|produc", t)),
 )
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?;])\s+")
 

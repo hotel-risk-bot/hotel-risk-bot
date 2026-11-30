@@ -954,7 +954,9 @@ def _is_high_risk_exclusion(text, coverage_key=None):
     on property)."""
     if not isinstance(text, str) or not text:
         return False
-    t = text.lower()
+    # "Exclusion- Liquor Liability" (Kinsale excess, Nov 30 2026) reads as "exclusion - liquor":
+    # a dash written tight against a word is spaced before the keywords are tried.
+    t = re.sub(r"(?<=[a-z)])\s*[-\u2013\u2014]\s+(?=[a-z])", " - ", text.lower())
     skip = _skip_keywords_for(coverage_key)
     return any(kw in t for kw in HIGH_RISK_EXCLUSION_KEYWORDS if kw not in skip)
 
@@ -4832,6 +4834,13 @@ def generate_coverage_section(doc, data, coverage_key, display_name):
             _scale = 7.5 / sum(_w) if sum(_w) else 1
             _R = WD_ALIGN_PARAGRAPH.RIGHT
             _hdr = [_rb_cols[i][0] for i in _keep]
+            # The column is payroll on a workers comp quote only. A liability or excess quote
+            # rates on sales, rooms or another base (Kinsale excess, Nov 30 2026: "per $1,000
+            # Gross Sales" printed under "Payroll").
+            _rb_payroll = (str(coverage_key or "").lower().startswith("workers")
+                           or any(isinstance(r, dict) and str(r.get("payroll", "") or "").strip() for r in rating))
+            if not _rb_payroll:
+                _hdr = ["Exposure" if h == "Payroll" else h for h in _hdr]
             _al = {j: _R for j, i in enumerate(_keep) if _rb_cols[i][0] in ("Payroll", "Rate", "Premium")}
             create_styled_table(doc, _hdr, [[r[i] for i in _keep] for r in rows],
                               col_widths=[x * _scale for x in _w],
