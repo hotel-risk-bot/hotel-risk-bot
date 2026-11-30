@@ -82,7 +82,8 @@ _FORM_NUMBER_TAIL_RE = re.compile(
 _SCHEDULE_HEADER_RE = re.compile(
     r"^\s*(FORMS?\s*:?|FORMS?\s+(?:AND|&)\s+ENDORSEMENTS?|SCHEDULE\s+OF\s+FORMS?(?:\s+AND\s+ENDORSEMENTS?)?|"
     r"(?:LISTING|LIST)\s+OF\s+FORMS?(?:\s+(?:AND|&)\s+ENDORSEMENTS?)?|"   # Burlington "LISTING OF FORMS AND ENDORSEMENTS"
-    r"FORMS?\s+SCHEDULE|ENDORSEMENTS?\s+SCHEDULE|APPLICABLE\s+FORMS?|POLICY\s+FORMS?(?:\s+AND\s+ENDORSEMENTS?)?)"
+    r"FORMS?\s+SCHEDULE|ENDORSEMENTS?\s+SCHEDULE|APPLICABLE\s+FORMS?|POLICY\s+FORMS?(?:\s+AND\s+ENDORSEMENTS?)?|"
+    r"EXCLUSIONS?\s+(?:AND|&)\s+ENDORSEMENTS?|ENDORSEMENTS?\s+(?:AND|&)\s+EXCLUSIONS?)"   # Kinsale "Exclusions and Endorsements:"
     r"(?:\s*[\(\[]?\s*-?\s*CONT(?:INUED|['’]?D)?\.?\s*[\)\]]?)?\s*:?\s*$",   # "(Cont'd)", "Continued"
     re.I,
 )
@@ -162,11 +163,33 @@ def _is_form_number(tok: str) -> bool:
     return bool(_FORM_NUMBER_FULL_RE.match(t))
 
 
+# "CAS3173-1220 - Exclusion - Human Trafficking": the number first, a spaced dash, then the
+# title (Kinsale quote letters, Nov 30 2026). The number is the shortest leading run of
+# tokens that is a form number; the title starts with a letter.
+_NUMBER_DASH_TITLE_RE = re.compile(r"^\s*(?P<num>\S+(?:\s\S+){0,5}?)\s+[-\u2013\u2014]\s+(?P<title>[A-Za-z(].*\S)\s*$")
+
+
+def _split_number_dash_title(t: str):
+    m = _NUMBER_DASH_TITLE_RE.match(t or "")
+    if not m:
+        return None
+    num = m.group("num").strip()
+    if not re.search(r"[A-Z]", num) or not _is_form_number(num):
+        return None
+    title = " ".join(m.group("title").split())
+    if sum(1 for c in title if c.isalpha()) < 4:
+        return None
+    return title, num
+
+
 def _split_row(line: str):
     """Return (description, form_number) when `line` is a schedule row, else None."""
     t = line.rstrip()
     if not t.strip():
         return None
+    dashed = _split_number_dash_title(t)
+    if dashed:
+        return dashed
     cols = [c for c in _COLUMN_SPLIT_RE.split(t.strip()) if c.strip()]
     if len(cols) >= 2:
         num = cols[-1].strip()
@@ -221,6 +244,28 @@ def _looks_like_continuation(line: str) -> bool:
 # A street address in the title column: a schedule of locations, not of forms
 # ("7216 55th Street, Sacramento, CA, 95823", "1100 North Cherry Street Tulare, CA 93274").
 _ADDRESS_DESC_RE = re.compile(r"^\d{1,6}\s+\S.*\b[A-Z]{2}\s*,?\s*\d{5}(?:-\d{4})?\s*$")
+
+
+# A number-dash-title row this long has reached the right margin of a Kinsale quote letter.
+_DASH_ROW_WRAP_MIN = 95
+
+
+def _dash_row_continuation(row_line: str, next_line: str) -> bool:
+    """The second line of a "NUMBER - Title" row the quote wrapped at the right margin
+    ("...Automatic Status When Required in Lease Agreement" / "with You"). The row must be
+    long enough to have reached the margin, and the next line a short piece of title: not
+    a row of its own, not page furniture, not a heading or a sentence of running text."""
+    if len((row_line or "").strip()) < _DASH_ROW_WRAP_MIN or not _split_number_dash_title(row_line):
+        return False
+    t = (next_line or "").strip()
+    if not t or len(t) > 120 or "$" in t or t.endswith(":") or t.endswith("."):
+        return False
+    if (_PAGE_MARK_RE.match(t) or _SCHEDULE_HEADER_RE.match(t) or _SCHEDULE_END_RE.match(t)
+            or _COLUMN_HEADER_RE.match(t) or _FOOTER_DESC_RE.search(t)):
+        return False
+    if _split_row(t) or _lone_form_number(t) or _is_prose(t):
+        return False
+    return sum(1 for c in t if c.isalpha()) >= 3
 
 
 def _row_desc_ok(desc: str) -> bool:
@@ -305,6 +350,19 @@ def _schedule_continues(lines: list, start: int, look: int = 15) -> bool:
     return False
 
 
+def count_schedule_rows(page_text: str) -> int:
+    """How many lines of one page read as rows of a forms schedule (a title and a form
+    number). The extractor's page scoring uses it so the continuation page of a forms
+    list, which carries no heading of its own, is never dropped."""
+    n = 0
+    for raw in (page_text or "").splitlines():
+        if _PAGE_MARK_RE.match(raw) or _COLUMN_HEADER_RE.match(raw):
+            continue
+        if _schedule_row(raw.rstrip()):
+            n += 1
+    return n
+
+
 def parse_forms_schedule(text: str) -> list[dict]:
     """Return [{form_number, description}] for every schedule row in `text`.
     Wrapped titles are joined with the following line, or with the indented halves
@@ -337,7 +395,12 @@ def parse_forms_schedule(text: str) -> list[dict]:
         if row:
             desc, num = row
             j = i + 1
-            if j < len(lines) and _looks_like_continuation(lines[j]):
+            if j < len(lines) and _dash_row_continuation(line, lines[j]):
+                # a title cut at one of its own dashes keeps it ("...Permits -" / "Blanket")
+                sep = " - " if re.search(r"\s[-\u2013\u2014]\s*$", line) else " "
+                desc = f"{desc}{sep}{lines[j].strip()}"
+                used.add(j)
+            elif j < len(lines) and _looks_like_continuation(lines[j]):
                 desc = f"{desc} {lines[j].strip()}"
                 used.add(j)
         else:

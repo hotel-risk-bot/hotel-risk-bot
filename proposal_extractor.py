@@ -254,6 +254,21 @@ def _score_page(page_text: str) -> float:
     # Also detect NASC/NXLL style form numbers (e.g., NASC 0002 08 09, NXLL 110)
     nasc_forms = re.findall(r'(?:NASC|NXLL|CSXC|CSIP)\s*\d{3,4}', page_text)
     all_form_count = len(form_numbers) + len(nasc_forms)
+    # A page of forms-schedule rows is critical whatever its heading (Nov 30 2026, RR Bensalem /
+    # Kinsale GL): the list ran onto a second page with no heading of its own, and its hyphenated
+    # numbers ("CAS3173-1220 - Exclusion - Human Trafficking") matched neither pattern above, so
+    # the page scored near zero, fell outside the text the model saw, and the proposal listed 34
+    # of 53 forms with the Human Trafficking exclusion among the 19 left off.
+    if not is_critical:
+        try:
+            from forms_schedule_audit import count_schedule_rows
+            _sched_rows = count_schedule_rows(page_text)
+        except Exception:
+            _sched_rows = 0
+        if _sched_rows >= 5:
+            score += 50.0
+            is_critical = True
+            is_forms_schedule = True
     if all_form_count >= 3:
         is_forms_schedule = True
         score += 10.0  # High boost for pages with form numbers - these are critical
