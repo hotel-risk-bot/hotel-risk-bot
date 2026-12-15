@@ -2354,10 +2354,32 @@ def generate_information_summary(doc, data):
 
     # First: count from SOV locations (most reliable source for property types)
     if sov_data and sov_data.get("locations"):
+        # One SOV location is counted once however many building rows it has. Rows are the same
+        # location when they share a location number; without numbers, when the addresses match
+        # closely AND the names agree. Two hotels side by side are two locations (Dec 15 2026,
+        # Murphco: the Holiday Inn at 2725 Graves Road and the Best Western at 2727 Graves Road
+        # were counted as one, "5 Hotel(s), 1 Office(s)" beside 7 locations).
+        _sov_seen = []      # (location number, address, city, name)
         for loc in sov_data["locations"]:
             addr = _normalize_addr(loc.get("address", ""))
-            if _addr_already_seen(addr):
+            _ln = str(loc.get("location_num", "") or "").strip().lstrip("0")
+            _lc = str(loc.get("city", "") or "").strip().lower()
+            _lname = re.sub(r"[^a-z0-9]", "", str(loc.get("dba", "") or loc.get("name", "") or "").lower())
+            _dup = False
+            for _sn, _sa, _sc, _sname in _sov_seen:
+                if _ln and _sn:
+                    _same = (_ln == _sn and (not addr or not _sa or _fuzzy_addr_match(addr, _sa)))
+                elif addr and addr == _sa and _lc == _sc:
+                    _same = True
+                else:
+                    _same = bool(addr and _sa and _lc == _sc and _fuzzy_addr_match(addr, _sa)
+                                 and (not _lname or not _sname or _lname == _sname))
+                if _same:
+                    _dup = True
+                    break
+            if _dup:
                 continue
+            _sov_seen.append((_ln, addr, _lc, _lname))
             seen_loc_addrs.append(addr)
             # Determine type: check ALL relevant fields (not just first truthy one)
             # Combine all descriptive fields for comprehensive matching
@@ -4883,9 +4905,43 @@ def generate_coverage_section(doc, data, coverage_key, display_name):
                              v.get("vin", ""), v.get("garage_location", "")])
             else:
                 rows.append(["", "", str(v), "", ""])
-        create_styled_table(doc, headers, rows,
-                          col_widths=[0.6, 1.2, 1.2, 2.5, 2.0],
-                          header_size=9, body_size=9)
+        # the last column is left out when no vehicle carries a garage location
+        if not any(str(r[4] or "").strip() for r in rows):
+            headers, rows = headers[:4], [r[:4] for r in rows]
+            create_styled_table(doc, headers, rows, col_widths=[0.8, 1.8, 2.0, 2.9],
+                              header_size=9, body_size=9)
+        else:
+            create_styled_table(doc, headers, rows,
+                              col_widths=[0.6, 1.2, 1.2, 2.5, 2.0],
+                              header_size=9, body_size=9)
+
+    # Rated Drivers (Auto) - Dec 15 2026, Murphco / Progressive: the quote's 19 rated drivers
+    # never reached the proposal. Name and points only; a date of birth is never printed.
+    drivers = cov.get("drivers", [])
+    if isinstance(drivers, list) and drivers:
+        d_rows = []
+        for d in drivers:
+            if isinstance(d, dict):
+                _dn = str(d.get("name", "") or "").strip()
+                if _dn:
+                    _pts = d.get("points", "")
+                    d_rows.append([_dn, "" if _pts in (None, "") else str(_pts)])
+            elif str(d or "").strip():
+                d_rows.append([str(d).strip(), ""])
+        if d_rows:
+            add_subsection_header(doc, "Rated Drivers")
+            _has_pts = any(r[1] for r in d_rows)
+            d_rows = [[str(i), r[0]] + ([r[1]] if _has_pts else []) for i, r in enumerate(d_rows, 1)]
+            _Cd = WD_ALIGN_PARAGRAPH.CENTER
+            create_styled_table(doc, ["#", "Driver"] + (["Points"] if _has_pts else []), d_rows,
+                              col_widths=[0.5, 5.8, 1.2] if _has_pts else [0.5, 7.0],
+                              header_size=9, body_size=9,
+                              col_alignments={0: _Cd, 2: _Cd} if _has_pts else {0: _Cd})
+            _dp = doc.add_paragraph()
+            _dr = _dp.add_run("Only the drivers listed above are rated on this quote. Please confirm the list is complete "
+                              "and tell us of any driver to add or remove before binding.")
+            _dr.italic = True
+            _dr.font.size = Pt(8)
     
     # Additional Coverages
     addl = cov.get("additional_coverages", [])

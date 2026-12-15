@@ -326,6 +326,30 @@ def _page_scrambled(text: str) -> bool:
     return len(words) < 0.03 * nonspace and hits * 1000 < 5 * nonspace
 
 
+_PAGE_SPLIT_RE = re.compile(r"(?m)(?=^--- Page \d+)")
+
+
+def _trim_page_margins(text):
+    """Remove each page's shared left margin and any trailing spaces.
+
+    pdftotext -layout indents a whole page by its left margin (64 spaces a line on a Progressive
+    quote). The margin carries nothing, so it goes; spacing inside a line is not touched, so
+    every column still lines up with the rows above and below it."""
+    if not isinstance(text, str) or not text:
+        return text
+    out = []
+    for page in _PAGE_SPLIT_RE.split(text):
+        lines = page.split("\n")
+        ind = sorted(len(ln) - len(ln.lstrip(" ")) for ln in lines
+                     if ln.strip() and not ln.startswith("--- Page"))
+        # the indent nine lines in ten share, so one flush-left line does not cancel the trim
+        cut = ind[len(ind) // 10] if ind else 0
+        out.append("\n".join(
+            ln.rstrip() if ln.startswith("--- Page")
+            else ln[min(cut, len(ln) - len(ln.lstrip(" "))):].rstrip() for ln in lines))
+    return "".join(out)
+
+
 def extract_text_from_pdf_smart(pdf_path: str, max_chars: int = 100000) -> str:
     """
     Smart PDF text extraction that prioritizes quote summary pages
@@ -1973,7 +1997,10 @@ The JSON structure should be:
         {{"description": "Medical Payments", "limit": "$X"}}
       ],
       "vehicle_schedule": [
-        {{"year": "XXXX", "make": "Make", "model": "Model", "vin": "VIN"}}
+        {{"year": "XXXX", "make": "Make", "model": "Model", "vin": "VIN", "garage_location": "Garaging zip or city"}}
+      ],
+      "drivers": [
+        {{"name": "Driver name as printed", "points": "0"}}
       ],
       "forms_endorsements": [],
       "subjectivities": []
@@ -2737,6 +2764,19 @@ class ProposalExtractor:
         # Calculate total and check if truncation is needed
         total_chars = sum(len(it["header"]) + len(it["text"]) for it in all_items)
         if total_chars > max_chars:
+            # Page margins are trimmed before the budget is shared out (Dec 15 2026, Murphco /
+            # Progressive: a 6-page auto quote was about 43,000 characters, 40% of it left
+            # margin, and its vehicle schedule at the end of the file was cut after the first
+            # vehicle). Only the copy the model reads changes; the audits below read each
+            # file's text as extracted.
+            _raw_items = all_items
+            all_items = [dict(it, text=_trim_page_margins(it["text"])) for it in all_items]
+            _sq_total = sum(len(it["header"]) + len(it["text"]) for it in all_items)
+            logger.info(f"Page margins trimmed: {total_chars} -> {_sq_total} chars")
+            total_chars = _sq_total
+        else:
+            _raw_items = all_items
+        if total_chars > max_chars:
             # Fair allocation: give each file a proportional budget, but ensure
             # every file gets at least 20K chars (or its full text if shorter)
             n_files = len(all_items)
@@ -2773,6 +2813,7 @@ class ProposalExtractor:
         else:
             combined_text = "\n".join(it["header"] + it["text"] for it in all_items)
             logger.info(f"All files fit within budget: {total_chars} chars across {len(all_items)} files")
+        all_items = _raw_items      # the passes and audits below read each file's text as extracted
 
         logger.info(f"Sending {len(combined_text)} chars to GPT for extraction")
 
@@ -3438,6 +3479,17 @@ TEXT:
                     logger.warning(f"Forms schedule audit raised {len(_aw)} warning(s)")
             except Exception as _fa_err:
                 logger.warning(f"Forms schedule audit failed (non-fatal): {_fa_err}")
+
+            # AUTO SCHEDULE CHECK (Dec 15 2026): every vehicle and rated driver printed on the
+            # auto quote reaches the proposal. See auto_schedule_audit.py for the why.
+            try:
+                from auto_schedule_audit import run_auto_schedule_audit
+                _an = run_auto_schedule_audit(
+                    data, [{"filename": it.get("filename", ""), "text": it.get("text", "")} for it in all_items])
+                if _an:
+                    logger.warning(f"Auto schedule check added rows on {len(_an)} coverage(s)")
+            except Exception as _as_err:
+                logger.warning(f"Auto schedule check failed (non-fatal): {_as_err}")
 
             # PREMIUM RECONCILIATION (Oct 12 2026): each coverage's premium / taxes / total
             # must agree with the figures printed on its own quote, and a line printed inside
