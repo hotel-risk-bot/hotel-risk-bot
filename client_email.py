@@ -352,7 +352,16 @@ def _line_rank(key):
     try:
         return _LINE_ORDER.index(key)
     except ValueError:
-        return len(_LINE_ORDER)
+        pass
+    # An extra quote of a line the order does not list (property_alt_3, liquor_liability_alt_1)
+    # sits right after that line's last listed entry, as on the Premium Summary page.
+    _m = re.fullmatch(r"([a-z][a-z0-9_]*?)_alt_(\d+)", str(key or ""))
+    if _m:
+        _fam = [i for i, k in enumerate(_LINE_ORDER)
+                if k == _m.group(1) or k.startswith(_m.group(1) + "_alt_")]
+        if _fam:
+            return max(_fam) + min(int(_m.group(2)), 99) / 100.0
+    return len(_LINE_ORDER)
 
 def _norm_addr(loc):
     """Normalized address key so a hotel and its signs are not counted as separate sites."""
@@ -578,6 +587,18 @@ def build_email_context(data, answers=None):
         _alt_m = re.fullmatch(r"(property|general_liability)_alt_([12])", key)
         if _alt_m:
             label = _alt_label(coverages, key, COVERAGE_LABELS[_alt_m.group(1)], int(_alt_m.group(2)) + 1)
+        elif key not in COVERAGE_LABELS:
+            # any other extra quote of a line (4th property quote, 2nd liquor quote): same name
+            # as its Premium Summary row, e.g. "Property (Lexington)"
+            _x_m = re.fullmatch(r"([a-z][a-z0-9_]*?)_alt_(\d+)", key)
+            if _x_m:
+                _x_base, _x_n = _x_m.group(1), int(_x_m.group(2))
+                if _x_base == "umbrella":
+                    label = f"Umbrella / Excess {_x_n + 1}"
+                else:
+                    label = _alt_label(coverages, key,
+                                       COVERAGE_LABELS.get(_x_base) or _x_base.replace("_", " ").title(),
+                                       _x_n + 1)
         proposed = _num(cov.get("total_premium")) or _num(cov.get("premium"))
         exp = _expiring_for(key, expiring, expiring_details) if has_expiring else 0.0
 

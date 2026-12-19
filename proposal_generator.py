@@ -127,6 +127,99 @@ def _alt_section_title(coverages, alt_key, line_name, fallback_option_number):
     return f"{line_name} Coverage — {carrier}"
 
 
+# ── Every quote that was read gets its place (HOS Management, Dec 19 2026) ───────────────────
+# The extractor stores a 2nd, 3rd ... quote of a line as <line>_alt_1 .. <line>_alt_4. The pages
+# below walked fixed name lists that knew property and GL up to _alt_2 and no second liquor,
+# crime, auto ... quote at all. HOS Management had four property quotes and two liquor quotes:
+# Lexington ($33,760.00, property_alt_3) and the second Mount Vernon liquor policy ($7,804.24,
+# liquor_liability_alt_1) were read, then left off the Premium Summary and its total
+# ($41,564.24 short), the Subjectivities page and the Carrier Ratings table, and the Lexington
+# section printed after Liquor as "Property Coverage — Option 4".
+_ALT_KEY_RE = re.compile(r"^(?P<base>[a-z][a-z0-9_]*?)_alt_(?P<n>\d+)$")
+_PROPERTY_ALT_MAX = 4          # the extractor fills <line>_alt_1 .. _alt_4
+# Alternates the Premium Summary lists by number, not by carrier; their headings stay 'Option N'.
+_NUMBERED_ALT_KEYS = ("workers_compensation_alt_1", "cyber_alt_1")
+
+
+def _alt_parts(key):
+    """('property', 3) for 'property_alt_3'; (None, 0) for a key that is not an extra quote."""
+    m = _ALT_KEY_RE.match(str(key or ""))
+    return (m.group("base"), int(m.group("n"))) if m else (None, 0)
+
+
+def _is_property_policy_key(key):
+    """The main property policy or any further property quote (property_alt_N)."""
+    return key == "property" or _alt_parts(key)[0] == "property"
+
+
+def _has_premium(cov):
+    if not isinstance(cov, dict):
+        return False
+    for f in ("total_premium", "premium"):
+        v = cov.get(f)
+        try:
+            if (_parse_currency(v) if isinstance(v, str) else float(v or 0)) > 0:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
+def _pretty_line(key):
+    return str(key or "").replace("_", " ").strip().title()
+
+
+def _unlisted_quotes(coverages, known):
+    """Extra quotes of a line (<line>_alt_N with a carrier or a premium) that `known` does not
+    name. A line the lists do not know at all is left alone: it has no section either, and a
+    stray entry (a package total beside its parts) must not be added to the account total."""
+    out = []
+    for key, cov in (coverages or {}).items():
+        if key in known or not isinstance(cov, dict):
+            continue
+        base, _n = _alt_parts(key)
+        if base and (str(cov.get("carrier") or "").strip() or _has_premium(cov)):
+            out.append(key)
+    return out
+
+
+def _name_every_quote(coverages, coverage_names):
+    """coverage_names plus a row for every quote in `coverages` that it does not list, so a page
+    that walks this list cannot leave out an extra quote that was read. It goes straight after
+    its line's last listed row and is named by its carrier like the listed ones ('Property
+    (Lexington)'; 'Option N' when the carrier is unknown). The list itself is returned when
+    nothing is missing, so a proposal without extra quotes prints exactly as before."""
+    coverages = coverages if isinstance(coverages, dict) else {}
+    missing = _unlisted_quotes(coverages, coverage_names)
+    if not missing:
+        return coverage_names
+    by_base = {}
+    for key in missing:
+        base, n = _alt_parts(key)
+        if base == "umbrella":
+            label = f"Umbrella / Excess {n + 1}"
+        else:
+            line = coverage_names.get(base) or _pretty_line(base)
+            label = _alt_label(coverages, key, line, n + 1)
+        by_base.setdefault(base, []).append((n, key, label))
+    listed = list(coverage_names.keys())
+
+    def _family(k):
+        return _alt_parts(k)[0] or k
+
+    out = {}
+    for i, k in enumerate(listed):
+        out[k] = coverage_names[k]
+        fam = _family(k)
+        if fam in by_base and not any(_family(k2) == fam for k2 in listed[i + 1:]):
+            for _n, ak, label in sorted(by_base.pop(fam)):
+                out[ak] = label
+    for fam in sorted(by_base):                       # extra quotes of a line the list does not name
+        for _n, ak, label in sorted(by_base[fam]):
+            out[ak] = label
+    return out
+
+
 def lookup_am_best(carrier_name):
     """Look up AM Best rating for a carrier. Returns rating or None."""
     if not carrier_name:
@@ -718,7 +811,7 @@ COVERAGE_FORM_REJECT_PREFIXES = {
 }
 # Alt slots inherit the base coverage's reject list
 for _base in ("property", "general_liability", "umbrella", "workers_compensation", "cyber"):
-    for _n in (1, 2, 3):
+    for _n in (1, 2, 3, 4):
         COVERAGE_FORM_REJECT_PREFIXES[f"{_base}_alt_{_n}"] = COVERAGE_FORM_REJECT_PREFIXES[_base]
 # Umbrella layers share umbrella's reject list
 for _l in (2, 3, 4):
@@ -1287,6 +1380,7 @@ def generate_premium_summary(doc, data):
     for _pa_key, _pa_n in (("property_alt_1", 2), ("property_alt_2", 3)):
         if _pa_key in coverages:
             coverage_names[_pa_key] = _alt_label(coverages, _pa_key, "Property", _pa_n)
+    coverage_names = _name_every_quote(coverages, coverage_names)   # 4th property quote, 2nd liquor quote ...
 
     # Determine if we have expiring data
     has_expiring = bool(expiring) or bool(expiring_details)
@@ -1655,6 +1749,7 @@ def generate_subjectivities(doc, data):
     for _pa_key, _pa_n in (("property_alt_1", 2), ("property_alt_2", 3)):
         if _pa_key in coverages:
             coverage_names[_pa_key] = _alt_label(coverages, _pa_key, "Property", _pa_n)
+    coverage_names = _name_every_quote(coverages, coverage_names)   # 4th property quote, 2nd liquor quote ...
 
     # Clean-up (subjectivity_rules.py): PartnerRe umbrella and Starr property broker-only items
     # never print and PartnerRe paperwork is due in 5 days (Stefan, Oct 28 2026); on every carrier
@@ -2737,7 +2832,7 @@ def _fuzzy_addr_match(addr1, addr2):
     return False
 
 
-_PROPERTY_ALT_KEYS = ("property_alt_1", "property_alt_2")
+_PROPERTY_ALT_KEYS = tuple(f"property_alt_{_n}" for _n in range(1, _PROPERTY_ALT_MAX + 1))
 
 
 def _property_policy_addresses(cov):
@@ -5052,7 +5147,7 @@ def generate_coverage_section(doc, data, coverage_key, display_name):
                             col_widths=[0.5, 7.0], header_size=9, body_size=9)
 
     # ── Warrants (property-specific) ──────────────────────────────────────
-    if coverage_key in ("property", "property_alt_1", "property_alt_2"):
+    if _is_property_policy_key(coverage_key):
         _warrants = cov.get("warrants", []) or []
         if _warrants:
             add_subsection_header(doc, "Warrants")
@@ -5069,7 +5164,7 @@ def generate_coverage_section(doc, data, coverage_key, display_name):
                                     header_size=9, body_size=9)
 
     # ── Policy Attachments (property-specific) ────────────────────────────
-    if coverage_key in ("property", "property_alt_1", "property_alt_2"):
+    if _is_property_policy_key(coverage_key):
         _attachments = cov.get("policy_attachments", []) or []
         # Patch AB: drop attachments that duplicate the Forms & Endorsements
         # schedule. Starr quotes list every endorsement BOTH as a numbered
@@ -5797,6 +5892,7 @@ def generate_carrier_rating(doc, data):
     for _pa_key, _pa_n in (("property_alt_1", 2), ("property_alt_2", 3)):
         if _pa_key in coverages:
             coverage_names[_pa_key] = _alt_label(coverages, _pa_key, "Property", _pa_n)
+    coverage_names = _name_every_quote(coverages, coverage_names)   # 4th property quote, 2nd liquor quote ...
 
     for key, display_name in coverage_names.items():
         cov = coverages.get(key)
@@ -6453,6 +6549,11 @@ def generate_proposal(data: dict, output_path: str) -> str:
     if "property_alt_2" in coverages:
         generate_coverage_section(doc, data, "property_alt_2",
                                   _alt_section_title(coverages, "property_alt_2", "Property", 3))
+    for _pn in range(3, _PROPERTY_ALT_MAX + 1):       # 4th and 5th property quotes (HOS Management)
+        _pk = f"property_alt_{_pn}"
+        if _pk in coverages:
+            generate_coverage_section(doc, data, _pk,
+                                      _alt_section_title(coverages, _pk, "Property", _pn + 1))
     if "excess_property" in coverages:
         generate_coverage_section(doc, data, "excess_property", "Excess Property Coverage — Layer 1")
     if "excess_property_2" in coverages:
@@ -6613,13 +6714,19 @@ def generate_proposal(data: dict, output_path: str) -> str:
     if "deductible_buydown" in coverages:
         generate_coverage_section(doc, data, "deductible_buydown", "Deductible Buy Down Coverage")
 
-    # Catch-all: generate sections for any remaining _alt_ keys not explicitly handled above
+    # Catch-all: generate sections for any remaining _alt_ keys not explicitly handled above.
+    # The heading follows the quote's Premium Summary row: the alternates that page lists by
+    # number (umbrella, cyber, workers comp) keep 'Option N'; any other extra quote is named by
+    # its carrier ('Liquor Liability Coverage — Mount Vernon Fire'), 'Option N' when unknown.
     for cov_key in sorted(coverages.keys()):
-        if "_alt_" in cov_key and cov_key not in ("property_alt_1", "property_alt_2",
+        if "_alt_" in cov_key and cov_key not in _PROPERTY_ALT_KEYS + (
                 "general_liability_alt_1", "general_liability_alt_2"):
             base_name = cov_key.split("_alt_")[0].replace("_", " ").title()
             alt_num = cov_key.split("_alt_")[-1]
             display = f"{base_name} Coverage — Option {int(alt_num) + 1}"
+            _cb, _cn = _alt_parts(cov_key)
+            if _cb and _cb != "umbrella" and cov_key not in _NUMBERED_ALT_KEYS:
+                display = _alt_section_title(coverages, cov_key, _pretty_line(_cb), _cn + 1)
             generate_coverage_section(doc, data, cov_key, display)
     
     # Part 3: Coverage Recommendations (before signature pages)
