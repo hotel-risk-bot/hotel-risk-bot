@@ -10,6 +10,9 @@ and prioritizes them over forms/endorsements boilerplate.
 
 import os
 import json
+import sys
+import threading
+import queue
 import time
 import logging
 import re
@@ -110,19 +113,22 @@ def _get_openai_client():
 
 
 # ---------------------------------------------------------------------------------------------
-# The main extraction call: room to answer, and a second read when the first runs out
+# Model calls that return JSON: streamed, bounded, and read again when the first read runs out
 # ---------------------------------------------------------------------------------------------
-# Dec 19 2026, HOS Management (7 quotes, 150,003 characters sent): the model worked for 8 min
-# 15 s and returned nothing - "GPT response: 0 chars, finish_reason=length" - and the page
-# showed "Failed to parse extraction results: Expecting value: line 1 column 1 (char 0)".
-# max_completion_tokens counts the model's thinking as well as its answer. The three runs on
-# Dec 15 wrote 50-65K characters of JSON inside the same 32,000-token allowance; this one spent
-# all 32,000 thinking. gpt-6.1-sol writes up to 128,000 tokens and thinks at "medium" unless told
-# otherwise.
+# Dec 19 2026, HOS Management (7 quotes, 22 locations, 150,003 characters sent). Three runs:
+#   1:19 pm  "GPT response: 0 chars, finish_reason=length" after 8 min 15 s. max_completion_tokens
+#            (then 32,000) counts the model's thinking as well as its answer; this submission
+#            spent all of it thinking.
+#   1:45 pm  with 64,000 tokens and a second read at low effort: no reply within 600 s, then no
+#            reply within 1,200 s. The request waited in silence for one finished answer, and an
+#            answer that takes much over ten minutes never arrived.
+# So every JSON call below is now STREAMED: the answer is received as it is written, which keeps
+# the connection alive, lets the page show progress, and lets this code stop a read that is not
+# getting anywhere. A read that never starts answering, is cut off, or comes back empty is read
+# once more with reasoning_effort "low". A run that worked before sends the same request, plus
+# "stream" and a higher ceiling.
 #
-# So the main call now gets a larger allowance, and when the reply still comes back empty, cut
-# off, or late, the submission is read once more with reasoning_effort "low". Runs that worked
-# before are sent exactly as before, apart from the higher ceiling.
+# gpt-6.1-sol and gpt-6.2-sol: 128,000 max output tokens, effort low/medium(default)/high/xhigh/max.
 
 
 def _env_number(name, default):
@@ -132,18 +138,59 @@ def _env_number(name, default):
         return float(default)
 
 
-EXTRACT_MAX_COMPLETION_TOKENS = int(_env_number("EXTRACT_MAX_COMPLETION_TOKENS", 64000))
+# How much quote text the main read is sent. Was 150,000: five of HOS Management's seven quotes
+# were cut from the end (one from 49,889 to 27,884 characters), and every multi-quote run in the
+# week's log was at the cap. 400,000 characters is 100-160K tokens, under the 272K-token line
+# where OpenAI's long-context prices start.
+EXTRACT_MAX_INPUT_CHARS = int(_env_number("EXTRACT_MAX_INPUT_CHARS", 400000))
+EXTRACT_MAX_COMPLETION_TOKENS = int(_env_number("EXTRACT_MAX_COMPLETION_TOKENS", 100000))
 EXTRACT_LEGACY_COMPLETION_TOKENS = 32000        # used only if the model refuses the larger number
-EXTRACT_FIRST_TRY_SECONDS = _env_number("EXTRACT_FIRST_TRY_SECONDS", 600)     # as before
-EXTRACT_RETRY_SECONDS = _env_number("EXTRACT_RETRY_SECONDS", 1200)
-# "" = the model's own default. Set EXTRACT_REASONING_EFFORT=low on Railway to read every
-# submission in the faster mode from the start.
+# "" = the model's own default. EXTRACT_REASONING_EFFORT=low on Railway reads every submission in
+# the faster mode from the start.
 EXTRACT_REASONING_EFFORT = (os.environ.get("EXTRACT_REASONING_EFFORT", "") or "").strip().lower()
 EXTRACT_RETRY_REASONING_EFFORT = "low"
+# "" = standard processing. EXTRACT_SERVICE_TIER=fast on Railway turns on OpenAI's Fast mode
+# (faster generation at a higher per-token price) for these calls.
+EXTRACT_SERVICE_TIER = (os.environ.get("EXTRACT_SERVICE_TIER", "") or "").strip().lower()
+
+# Seconds. "think" = how long a read may go before the first character of its answer arrives;
+# "total" = the whole read. The three good runs on Dec 15 finished in 203-247 s all told.
+_MAIN_LIMITS = dict(
+    think=_env_number("EXTRACT_THINK_SECONDS", 300),
+    total=_env_number("EXTRACT_FIRST_TRY_SECONDS", 900),
+    retry_think=_env_number("EXTRACT_RETRY_THINK_SECONDS", 480),
+    retry_total=_env_number("EXTRACT_RETRY_SECONDS", 1500),
+)
+_PASS_LIMITS = dict(
+    think=_env_number("PASS_THINK_SECONDS", 150),
+    total=_env_number("PASS_TOTAL_SECONDS", 300),
+    retry_think=_env_number("PASS_RETRY_THINK_SECONDS", 240),
+    retry_total=_env_number("PASS_RETRY_TOTAL_SECONDS", 420),
+)
+_NOTE_EVERY_SECONDS = 15
 
 
 class ExtractionReplyError(Exception):
-    """The model gave no usable answer to the main extraction call. The text is for the user."""
+    """A model call gave no usable answer. `problems` holds one phrase per read."""
+
+    def __init__(self, message, problems=None):
+        super().__init__(message)
+        self.problems = list(problems or [])
+
+
+class _ReadGaveUp(Exception):
+    """One streamed read was stopped by this code. The text is a phrase for the user."""
+
+
+class _StreamedReply:
+    """What a call site reads from a chat completion: choices[0].message.content, choices[0].finish_reason, usage."""
+
+    def __init__(self, text, finish_reason, usage=None, seconds=0.0, first_seconds=None):
+        from types import SimpleNamespace as _NS
+        self.choices = [_NS(message=_NS(content=text), finish_reason=finish_reason)]
+        self.usage = usage
+        self.seconds = seconds
+        self.first_seconds = first_seconds
 
 
 def _openai_error(name):
@@ -167,12 +214,125 @@ def _reply_usage(response):
         return None, None
 
 
-def _main_extraction_reply(messages, what="", progress=None):
-    """Send the main extraction request and return (text, finish_reason).
+def _minutes(seconds):
+    m = max(1, int(round(float(seconds) / 60)))
+    return f"{m} minute{'s' if m != 1 else ''}"
 
-    One read at the model's usual effort; if that comes back empty, cut off or late, one more
-    read at low reasoning effort with a longer wait. Raises ExtractionReplyError, worded for
-    the person at the screen, when neither read produces a complete answer."""
+
+def _stream_once(kwargs, think_seconds, total_seconds, note=None):
+    """Send one request with stream=True and collect the answer as it arrives.
+
+    The HTTP read runs on its own thread and hands chunks over a queue, so the two limits are
+    enforced here whatever the connection is doing: `think_seconds` until the first character of
+    the answer, `total_seconds` for the whole read. Raises _ReadGaveUp when a limit passes, and
+    the OpenAI library's own error when the request itself fails."""
+    chunks, stop, holder = queue.Queue(), threading.Event(), {}
+
+    def _pump():
+        stream = None
+        try:
+            # No bytes for this long ends the read on the HTTP side as well, so an abandoned
+            # thread cannot wait forever. No automatic resend: this code decides what to send next.
+            client = _get_openai_client().with_options(
+                timeout=_openai_timeout_for(max(float(think_seconds), 60.0) + 30.0), max_retries=0)
+            stream = client.chat.completions.create(stream=True, stream_options={"include_usage": True}, **kwargs)
+            holder["stream"] = stream
+            for chunk in stream:
+                if stop.is_set():
+                    break
+                chunks.put(("chunk", chunk))
+            chunks.put(("end", None))
+        except BaseException as e:      # handed to the reading side, never lost in the thread
+            chunks.put(("error", e))
+        finally:
+            try:
+                if stream is not None:
+                    stream.close()
+            except Exception:
+                pass
+
+    threading.Thread(target=_pump, name="openai-stream", daemon=True).start()
+    started = time.monotonic()
+    parts, n_chars, finish, usage, first_at, last_note = [], 0, None, None, None, started
+
+    def _abandon():
+        stop.set()
+        try:
+            if holder.get("stream") is not None:
+                holder["stream"].close()
+        except Exception:
+            pass
+
+    while True:
+        now = time.monotonic()
+        elapsed = now - started
+        if first_at is None and elapsed > think_seconds:
+            _abandon()
+            raise _ReadGaveUp(f"spent {_minutes(think_seconds)} thinking without starting its answer")
+        if elapsed > total_seconds:
+            _abandon()
+            raise _ReadGaveUp(f"was still writing after {_minutes(total_seconds)} ({n_chars:,} characters so far)")
+        if note and now - last_note >= _NOTE_EVERY_SECONDS:
+            last_note = now
+            try:
+                note(n_chars, elapsed)
+            except Exception:
+                pass
+        limit = (think_seconds if first_at is None else total_seconds) - elapsed
+        try:
+            kind, item = chunks.get(timeout=max(0.02, min(limit, 2.0, _NOTE_EVERY_SECONDS)))
+        except queue.Empty:
+            continue
+        if kind == "error":
+            timeout_err = _openai_error("APITimeoutError")
+            if timeout_err and isinstance(item, timeout_err):
+                raise _ReadGaveUp(f"went silent for {_minutes(max(float(think_seconds), 60.0) + 30.0)}"
+                                  + (f" after {n_chars:,} characters" if n_chars else " without starting its answer"))
+            raise item
+        if kind == "end":
+            break
+        chunk_usage = getattr(item, "usage", None)
+        if chunk_usage is not None:
+            usage = chunk_usage
+        for choice in (getattr(item, "choices", None) or []):
+            piece = getattr(getattr(choice, "delta", None), "content", None)
+            if piece:
+                if first_at is None:
+                    first_at = time.monotonic()
+                parts.append(piece)
+                n_chars += len(piece)
+            if getattr(choice, "finish_reason", None):
+                finish = choice.finish_reason
+    return _StreamedReply("".join(parts), finish or "incomplete", usage,
+                          seconds=time.monotonic() - started,
+                          first_seconds=(first_at - started) if first_at is not None else None)
+
+
+def _create_with_room(label=None, progress=None, limits=None, **kwargs):
+    """Stand-in for `_get_openai_client().chat.completions.create(...)` on a JSON call.
+
+    Streams the answer (see _stream_once). When the read never starts answering, is cut off, or
+    comes back empty, it is read once more at low reasoning effort with twice the allowance. A
+    model that refuses reasoning_effort, the allowance or the service tier is asked again
+    without it; a 429 or 5xx is resent once. Returns an object with the same
+    choices[0].message.content / finish_reason / usage a call site already reads. Raises
+    ExtractionReplyError when neither read produces a complete answer."""
+    if label is None:
+        try:
+            label = sys._getframe(1).f_code.co_name
+        except Exception:
+            label = "model call"
+    lim = limits or _PASS_LIMITS
+    allowance = int(kwargs.get("max_completion_tokens") or EXTRACT_LEGACY_COMPLETION_TOKENS)
+    first_effort = (kwargs.get("reasoning_effort") or "").strip().lower()
+    if first_effort == EXTRACT_RETRY_REASONING_EFFORT:
+        steps = [dict(effort=first_effort, allowance=allowance, think=lim["retry_think"], total=lim["retry_total"])]
+    else:
+        steps = [dict(effort=first_effort, allowance=allowance, think=lim["think"], total=lim["total"]),
+                 dict(effort=EXTRACT_RETRY_REASONING_EFFORT,
+                      allowance=min(max(allowance * 2, allowance), max(allowance, EXTRACT_MAX_COMPLETION_TOKENS)),
+                      think=lim["retry_think"], total=lim["retry_total"])]
+
     def _say(msg):
         if progress:
             try:
@@ -180,85 +340,109 @@ def _main_extraction_reply(messages, what="", progress=None):
             except Exception:
                 pass
 
-    first_effort = EXTRACT_REASONING_EFFORT
-    steps = [dict(effort=first_effort, seconds=EXTRACT_FIRST_TRY_SECONDS)]
-    if first_effort != EXTRACT_RETRY_REASONING_EFFORT:
-        steps.append(dict(effort=EXTRACT_RETRY_REASONING_EFFORT, seconds=EXTRACT_RETRY_SECONDS))
-    else:
-        steps[0]["seconds"] = EXTRACT_RETRY_SECONDS
-
-    timeout_err = _openai_error("APITimeoutError")
     bad_request = _openai_error("BadRequestError")
     transient = tuple(c for c in (_openai_error("RateLimitError"), _openai_error("APIConnectionError"),
                                   _openai_error("InternalServerError")) if c)
     problems = []
     for n, step in enumerate(steps, 1):
-        kwargs = dict(model=GPT_MODEL, messages=messages, response_format={"type": "json_object"},
-                      max_completion_tokens=EXTRACT_MAX_COMPLETION_TOKENS)
+        kw = dict(kwargs)
+        kw["max_completion_tokens"] = step["allowance"]
         if step["effort"]:
-            kwargs["reasoning_effort"] = step["effort"]
+            kw["reasoning_effort"] = step["effort"]
+        else:
+            kw.pop("reasoning_effort", None)
+        if EXTRACT_SERVICE_TIER:
+            kw["service_tier"] = EXTRACT_SERVICE_TIER
+        lead = ""
         if n > 1:
-            mins = max(1, int(round(step["seconds"] / 60)))
+            lead = "Large submission, second read in a faster mode. "
             _say(f"Large submission: the first read {problems[-1]}. Reading it again in a faster mode "
-                 f"(up to {mins} more minute{'s' if mins != 1 else ''})")
-        response, sent, transient_left = None, 0, 1
-        while response is None and sent < 4:
+                 f"(up to {_minutes(step['total'])} more)")
+
+        def _note(chars, elapsed, _lead=lead):
+            _say(_lead + (f"The AI is writing its answer: {chars:,} characters so far" if chars
+                          else "The AI is reading the quotes"))
+            logger.info(f"{label} read {n}: {'writing, ' + format(chars, ',') + ' chars' if chars else 'thinking'} at {elapsed:.0f}s")
+
+        reply, sent, transient_left = None, 0, 1
+        while reply is None and sent < 5:
             sent += 1
-            # No automatic resend: a request that ran out of time is not sent again as it was.
-            client = _get_openai_client().with_options(timeout=_openai_timeout_for(step["seconds"]), max_retries=0)
-            _desc = (f"effort={kwargs.get('reasoning_effort') or 'model default'}, "
-                     f"max_completion_tokens={kwargs['max_completion_tokens']}, wait up to {step['seconds']:.0f}s")
-            logger.info(f"Main extraction read {n} of {len(steps)}: {_desc}")
+            logger.info(f"{label} read {n} of {len(steps)}: effort={kw.get('reasoning_effort') or 'model default'}, "
+                        f"max_completion_tokens={kw['max_completion_tokens']}, "
+                        f"answer must start within {step['think']:.0f}s and finish within {step['total']:.0f}s"
+                        + (f", service_tier={kw['service_tier']}" if kw.get("service_tier") else ""))
             try:
-                response = client.chat.completions.create(**kwargs)
+                reply = _stream_once(kw, step["think"], step["total"], note=_note if progress else None)
+            except _ReadGaveUp as gave_up:
+                logger.warning(f"{label} read {n}: {gave_up}")
+                problems.append(str(gave_up))
+                break
             except Exception as e:
                 text = str(e)
-                if timeout_err and isinstance(e, timeout_err):
-                    logger.warning(f"Main extraction read {n}: no reply within {step['seconds']:.0f}s")
-                    _m = max(1, int(round(step["seconds"] / 60)))
-                    problems.append(f"took longer than {_m} minute{'s' if _m != 1 else ''}")
-                    break
-                if bad_request and isinstance(e, bad_request) and "reasoning" in text.lower() and "reasoning_effort" in kwargs:
-                    logger.warning(f"Main extraction read {n}: model refused reasoning_effort ({text[:200]}); resending without it")
-                    kwargs.pop("reasoning_effort")
+                refused = bool(bad_request) and isinstance(e, bad_request)
+                if refused and "reasoning" in text.lower() and "reasoning_effort" in kw:
+                    logger.warning(f"{label} read {n}: model refused reasoning_effort ({text[:200]}); resending without it")
+                    kw.pop("reasoning_effort")
                     continue
-                if (bad_request and isinstance(e, bad_request) and ("max_completion_tokens" in text or "max_tokens" in text)
-                        and kwargs["max_completion_tokens"] > EXTRACT_LEGACY_COMPLETION_TOKENS):
-                    logger.warning(f"Main extraction read {n}: model refused max_completion_tokens="
-                                   f"{kwargs['max_completion_tokens']} ({text[:200]}); resending with {EXTRACT_LEGACY_COMPLETION_TOKENS}")
-                    kwargs["max_completion_tokens"] = EXTRACT_LEGACY_COMPLETION_TOKENS
+                if refused and "service_tier" in text and "service_tier" in kw:
+                    logger.warning(f"{label} read {n}: model refused service_tier ({text[:200]}); resending without it")
+                    kw.pop("service_tier")
+                    continue
+                if (refused and ("max_completion_tokens" in text or "max_tokens" in text)
+                        and kw["max_completion_tokens"] > EXTRACT_LEGACY_COMPLETION_TOKENS):
+                    logger.warning(f"{label} read {n}: model refused max_completion_tokens={kw['max_completion_tokens']} "
+                                   f"({text[:200]}); resending with {EXTRACT_LEGACY_COMPLETION_TOKENS}")
+                    kw["max_completion_tokens"] = EXTRACT_LEGACY_COMPLETION_TOKENS
                     continue
                 if transient and isinstance(e, transient) and transient_left:
                     transient_left -= 1
-                    logger.warning(f"Main extraction read {n}: {type(e).__name__} ({text[:200]}); resending once in 10s")
+                    logger.warning(f"{label} read {n}: {type(e).__name__} ({text[:200]}); resending once")
                     time.sleep(_env_number("EXTRACT_RESEND_PAUSE_SECONDS", 10))
                     continue
                 raise
-        if response is None:
-            if not problems or len(problems) < n:
+        if reply is None:
+            if len(problems) < n:
                 problems.append("could not be sent")
             continue
 
-        choice = response.choices[0]
-        text = choice.message.content or ""
-        finish = choice.finish_reason
-        used, thinking = _reply_usage(response)
-        logger.info(f"Main extraction read {n}: {len(text)} chars, finish_reason={finish}, "
-                    f"completion_tokens={used}, reasoning_tokens={thinking}")
+        text = reply.choices[0].message.content or ""
+        finish = reply.choices[0].finish_reason
+        used, thinking = _reply_usage(reply)
+        logger.info(f"{label} read {n}: {len(text)} chars, finish_reason={finish}, completion_tokens={used}, "
+                    f"reasoning_tokens={thinking}, first character at "
+                    f"{'-' if reply.first_seconds is None else format(reply.first_seconds, '.0f') + 's'}, done at {reply.seconds:.0f}s")
+        if finish == "stop" and text.strip():
+            return reply
         if finish == "length":
-            allowance = kwargs["max_completion_tokens"]
-            problems.append(f"used its whole {allowance:,}-token allowance thinking and wrote nothing" if not text.strip()
-                            else f"ran out of its {allowance:,}-token allowance part-way through the answer")
-            continue
-        if not text.strip():
+            problems.append(f"used its whole {kw['max_completion_tokens']:,}-token allowance thinking and wrote nothing"
+                            if not text.strip() else
+                            f"ran out of its {kw['max_completion_tokens']:,}-token allowance part-way through the answer")
+        elif finish == "incomplete":
+            problems.append(f"lost its connection after {len(text):,} characters")
+        elif not text.strip():
             problems.append(f"came back empty (finish_reason={finish})")
-            continue
-        return text, finish
+        else:
+            problems.append(f"stopped early (finish_reason={finish})")
 
-    detail = "; ".join(f"read {i}: {p}" for i, p in enumerate(problems, 1))
-    raise ExtractionReplyError(
-        "The AI could not finish reading this submission" + (f" ({what})" if what else "") + ". "
-        + detail[:1].upper() + detail[1:] + ". Nothing was extracted. Click Extract & Analyze to try again.")
+    raise ExtractionReplyError(f"{label}: " + "; ".join(f"read {i}: {p}" for i, p in enumerate(problems, 1)), problems)
+
+
+def _main_extraction_reply(messages, what="", progress=None):
+    """The main extraction request. Returns (text, finish_reason); raises ExtractionReplyError
+    worded for the person at the screen when neither read produces a complete answer."""
+    kwargs = dict(model=GPT_MODEL, messages=messages, response_format={"type": "json_object"},
+                  max_completion_tokens=EXTRACT_MAX_COMPLETION_TOKENS)
+    if EXTRACT_REASONING_EFFORT:
+        kwargs["reasoning_effort"] = EXTRACT_REASONING_EFFORT
+    try:
+        reply = _create_with_room(label="Main extraction", progress=progress, limits=_MAIN_LIMITS, **kwargs)
+    except ExtractionReplyError as e:
+        detail = "; ".join(f"read {i}: {p}" for i, p in enumerate(e.problems, 1)) or str(e)
+        raise ExtractionReplyError(
+            "The AI could not finish reading this submission" + (f" ({what})" if what else "") + ". "
+            + detail[:1].upper() + detail[1:] + ". Nothing was extracted. Click Extract & Analyze to try again.",
+            e.problems)
+    return reply.choices[0].message.content, reply.choices[0].finish_reason
 
 
 # Keywords that indicate a page contains important quote data (high priority)
@@ -2887,7 +3071,7 @@ def format_verification_message(data: dict) -> str:
 async def apply_corrections(data: dict, corrections_text: str) -> dict:
     """Use GPT to apply user corrections to the extracted data."""
     try:
-        response = _get_openai_client().chat.completions.create(
+        response = _create_with_room(
             model=GPT_MODEL,
             messages=[
                 {"role": "system", "content": "You are an insurance data correction assistant. Apply the user's corrections to the extracted data JSON. Return the corrected JSON object. Only modify the fields mentioned in the corrections, keep everything else the same."},
@@ -2935,7 +3119,7 @@ class ProposalExtractor:
         """
         # Combine all text sources with FAIR BUDGET ALLOCATION
         # Ensures every file gets represented even when total exceeds max_chars
-        max_chars = 150000
+        max_chars = EXTRACT_MAX_INPUT_CHARS     # was 150,000; see the note at EXTRACT_MAX_INPUT_CHARS
         all_items = []
         for item in pdf_texts:
             header = f"\n{'='*60}\nFILE: {item['filename']}\n{'='*60}\n"
@@ -3105,7 +3289,7 @@ class ProposalExtractor:
 
     TEXT:
     {_xs_text}"""
-                            _xs_response = _get_openai_client().chat.completions.create(
+                            _xs_response = _create_with_room(
                                 model=GPT_MODEL,
                                 messages=[
                                     {"role": "system", "content": "You are an insurance data extraction specialist. Extract the umbrella/excess liability coverage data and return valid JSON."},
@@ -3137,7 +3321,7 @@ class ProposalExtractor:
 
                 def _single_file_extract(_ftext, _fname):
                     _hdr = f"\n{'='*60}\nFILE: {_fname}\n{'='*60}\n"
-                    _resp = _get_openai_client().chat.completions.create(
+                    _resp = _create_with_room(
                         model=GPT_MODEL,
                         messages=[
                             {"role": "system", "content": EXTRACTION_SYSTEM_PROMPT},
@@ -3214,7 +3398,7 @@ class ProposalExtractor:
                             "Do NOT merge separate quotes into one layer. Each quote with its own carrier = one layer.\n\n"
                             f"{_filename_hints}TEXT:\n{_tower_text}"
                         )
-                        _tower_response = _get_openai_client().chat.completions.create(
+                        _tower_response = _create_with_room(
                             model=GPT_MODEL,
                             messages=[
                                 {"role": "system", "content": "You are an insurance data extraction specialist. Extract all excess/umbrella tower layers as separate entries. Never merge distinct quotes."},
@@ -3439,7 +3623,7 @@ class ProposalExtractor:
                             f"TEXT:\n{_sections}"
                         )
                         try:
-                            _alt_response = _get_openai_client().chat.completions.create(
+                            _alt_response = _create_with_room(
                                 model=GPT_MODEL,
                                 messages=[
                                     {"role": "system", "content": "You are an insurance data extraction specialist. Extract the SPECIFIC General Liability quote identified by the target filename. Do not merge it with other GL quotes in the document set."},
@@ -3488,7 +3672,7 @@ class ProposalExtractor:
                                             f'"exposure_basis": "Gross Sales", "exposure": "$X", "rate": "X.XXXX", "premium": "$X"}}]}}\n\n'
                                             f"DOCUMENT TEXT:\n{_alt_schedule_text[:40000]}"
                                         )
-                                        _alt_sched_resp = _get_openai_client().chat.completions.create(
+                                        _alt_sched_resp = _create_with_room(
                                             model=GPT_MODEL,
                                             messages=[
                                                 {"role": "system", "content": "You are an expert at extracting per-location liability exposure tables from insurance quotes. Return EVERY row of the Liability Premises Schedule."},
@@ -3558,7 +3742,7 @@ Only include limits NOT already extracted. If none found, return {{"additional_l
 TEXT:
 {_addl_text}"""
                     try:
-                        _addl_resp = _get_openai_client().chat.completions.create(
+                        _addl_resp = _create_with_room(
                             model=MINI_MODEL,
                             messages=[
                                 {"role": "system", "content": "Extract additional GL limits beyond the standard 6 CGL limits."},
@@ -4040,7 +4224,7 @@ DOCUMENT TEXT:
 {relevant_text}"""
             
             try:
-                response = _get_openai_client().chat.completions.create(
+                response = _create_with_room(
                     model=PASS_MODEL,
                     messages=[
                         {"role": "system", "content": "You are an expert insurance forms extraction assistant. Extract every form number and endorsement exactly as written."},
@@ -4209,7 +4393,7 @@ DOCUMENT TEXT:
 {relevant_text}"""
         
         try:
-            response = _get_openai_client().chat.completions.create(
+            response = _create_with_room(
                 model=PASS_MODEL,
                 messages=[
                     {"role": "system", "content": "You are an expert at extracting location data from insurance documents. Extract every covered location address AND every row from the Schedule of Classes table. Do NOT truncate - include ALL rows."},
@@ -4323,7 +4507,7 @@ DOCUMENT TEXT:
 {relevant_text}"""
         
         try:
-            response = _get_openai_client().chat.completions.create(
+            response = _create_with_room(
                 model=PASS_MODEL,
                 messages=[
                     {"role": "system", "content": "You are an expert at extracting property insurance sublimits and extensions of coverage. Extract every sublimit with its exact dollar amount."},
