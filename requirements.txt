@@ -9,7 +9,11 @@ APScheduler>=3.10.0
 PyJWT>=2.8.0
 cryptography>=41.0.0
 python-docx>=1.1.0
-openai>=1.30.0
+# Pinned Dec 19 2026. Left open ("openai>=1.30.0"), a fresh install picked up a new release
+# of the HTTP library underneath (httpx2 2.17.0) and every extraction failed. Both are fixed
+# to the versions a fresh install resolves to today; raise them together, on purpose.
+openai==3.74.1
+httpx2==2.18.1
 openpyxl>=3.1.0
 pdfplumber>=0.11.0
 pdf2image>=1.16.0

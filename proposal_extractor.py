@@ -58,6 +58,30 @@ except ValueError:
 SCRAMBLED_OCR_MAX_CHARS = 30000
 
 
+OPENAI_READ_TIMEOUT_SECONDS = 600.0      # 10 min for large extractions
+OPENAI_CONNECT_TIMEOUT_SECONDS = 30.0
+
+
+def _openai_timeout():
+    """The client's timeout, built from the OpenAI library's own Timeout class.
+
+    Dec 19 2026: every extraction failed with "Invalid timeout: expected a number, `None`, a
+    tuple or `httpx2.Timeout`, got <class 'httpx.Timeout'>". The OpenAI library moved from
+    httpx to httpx2 in 2.47.0 (July 2026), and httpx2 2.17.0 (Nov 30 2026) stopped accepting
+    the older library's Timeout object. This file built its timeout with `import httpx`, which
+    still imports on the server because python-telegram-bot installs it, so the first fresh
+    install after Nov 30 handed the client the wrong library's object.
+
+    `openai.Timeout` is whichever class the installed library takes, so it cannot drift again.
+    A plain number is the fallback: every version accepts one."""
+    try:
+        from openai import Timeout as _OpenAITimeout
+        return _OpenAITimeout(OPENAI_READ_TIMEOUT_SECONDS, connect=OPENAI_CONNECT_TIMEOUT_SECONDS)
+    except Exception as _t_err:
+        logger.warning(f"openai.Timeout unavailable ({_t_err}); using a plain {OPENAI_READ_TIMEOUT_SECONDS:.0f}s timeout")
+        return OPENAI_READ_TIMEOUT_SECONDS
+
+
 def _get_openai_client():
     """Lazy-initialize the OpenAI client."""
     global _client
@@ -68,11 +92,14 @@ def _get_openai_client():
                 "OPENAI_API_KEY environment variable not set. "
                 "Please add it to your Railway environment variables."
             )
-        import httpx
-        _client = OpenAI(
-            api_key=api_key,
-            timeout=httpx.Timeout(600.0, connect=30.0)  # 10 min for large extractions
-        )
+        try:
+            _client = OpenAI(api_key=api_key, timeout=_openai_timeout())
+        except TypeError as _c_err:
+            # The library refused the timeout object: fall back to a plain number so a
+            # dependency change can never again stop every extraction at this line.
+            logger.warning(f"OpenAI client refused the timeout object ({_c_err}); "
+                           f"using a plain {OPENAI_READ_TIMEOUT_SECONDS:.0f}s timeout")
+            _client = OpenAI(api_key=api_key, timeout=OPENAI_READ_TIMEOUT_SECONDS)
     return _client
 
 
