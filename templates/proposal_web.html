@@ -1170,7 +1170,9 @@ btnExtract.addEventListener('click', async () => {
         let extractResult = null;
         let pollCount = 0;
         let pollMisses = 0;
-        const maxPolls = 120; // 10 minutes max (120 * 5s)
+        // 45 minutes (540 * 5s). Most runs finish in 4-7 minutes; a large submission that needs a
+        // second read (first read up to 10 min, second up to 20, then the checks) can take longer.
+        const maxPolls = 540;
         while (pollCount < maxPolls) {
             await new Promise(r => setTimeout(r, 5000)); // wait 5 seconds
             pollCount++;
@@ -1202,7 +1204,7 @@ btnExtract.addEventListener('click', async () => {
             const progressMsg = statusData.progress || 'Processing...';
             showLoading('Extracting insurance data with AI...', `${progressMsg} (${timeStr} elapsed)`);
         }
-        if (!extractResult) throw new Error('Extraction timed out after 10 minutes');
+        if (!extractResult) throw new Error('Extraction is still running after 45 minutes. Reload the page and try again.');
 
         extractedData = extractResult.data;
 

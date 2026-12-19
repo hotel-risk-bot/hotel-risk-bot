@@ -1515,11 +1515,17 @@ def _run_extraction(session_id):
                 return
         else:
             # Step 2: Single combined GPT call for ALL files at once
-            session["extract_progress"] = "Analyzing with AI... this may take 1-3 minutes"
+            session["extract_progress"] = "Analyzing with AI... this usually takes 4-7 minutes"
             _set_session(session_id, session)
             logger.info(f"Sending {len(all_pdf_texts)} PDFs + {len(all_excel_data)} Excel files to GPT in single call")
+
+            def _extract_progress(msg):
+                # The page shows this line while it waits (a second read of a large submission).
+                session["extract_progress"] = msg
+                _set_session(session_id, session)
+
             merged_data = extractor.structure_insurance_data(
-                all_pdf_texts, all_excel_data, session["client_name"]
+                all_pdf_texts, all_excel_data, session["client_name"], progress=_extract_progress
             )
 
             if not merged_data or "error" in merged_data:

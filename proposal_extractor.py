@@ -10,6 +10,7 @@ and prioritizes them over forms/endorsements boilerplate.
 
 import os
 import json
+import time
 import logging
 import re
 import subprocess
@@ -74,12 +75,17 @@ def _openai_timeout():
 
     `openai.Timeout` is whichever class the installed library takes, so it cannot drift again.
     A plain number is the fallback: every version accepts one."""
+    return _openai_timeout_for(OPENAI_READ_TIMEOUT_SECONDS)
+
+
+def _openai_timeout_for(read_seconds):
+    """A timeout with `read_seconds` to wait for the reply and the usual 30 seconds to connect."""
     try:
         from openai import Timeout as _OpenAITimeout
-        return _OpenAITimeout(OPENAI_READ_TIMEOUT_SECONDS, connect=OPENAI_CONNECT_TIMEOUT_SECONDS)
+        return _OpenAITimeout(float(read_seconds), connect=OPENAI_CONNECT_TIMEOUT_SECONDS)
     except Exception as _t_err:
-        logger.warning(f"openai.Timeout unavailable ({_t_err}); using a plain {OPENAI_READ_TIMEOUT_SECONDS:.0f}s timeout")
-        return OPENAI_READ_TIMEOUT_SECONDS
+        logger.warning(f"openai.Timeout unavailable ({_t_err}); using a plain {float(read_seconds):.0f}s timeout")
+        return float(read_seconds)
 
 
 def _get_openai_client():
@@ -101,6 +107,158 @@ def _get_openai_client():
                            f"using a plain {OPENAI_READ_TIMEOUT_SECONDS:.0f}s timeout")
             _client = OpenAI(api_key=api_key, timeout=OPENAI_READ_TIMEOUT_SECONDS)
     return _client
+
+
+# ---------------------------------------------------------------------------------------------
+# The main extraction call: room to answer, and a second read when the first runs out
+# ---------------------------------------------------------------------------------------------
+# Dec 19 2026, HOS Management (7 quotes, 150,003 characters sent): the model worked for 8 min
+# 15 s and returned nothing - "GPT response: 0 chars, finish_reason=length" - and the page
+# showed "Failed to parse extraction results: Expecting value: line 1 column 1 (char 0)".
+# max_completion_tokens counts the model's thinking as well as its answer. The three runs on
+# Dec 15 wrote 50-65K characters of JSON inside the same 32,000-token allowance; this one spent
+# all 32,000 thinking. gpt-6.1-sol writes up to 128,000 tokens and thinks at "medium" unless told
+# otherwise.
+#
+# So the main call now gets a larger allowance, and when the reply still comes back empty, cut
+# off, or late, the submission is read once more with reasoning_effort "low". Runs that worked
+# before are sent exactly as before, apart from the higher ceiling.
+
+
+def _env_number(name, default):
+    try:
+        return float(os.environ.get(name, "") or default)
+    except ValueError:
+        return float(default)
+
+
+EXTRACT_MAX_COMPLETION_TOKENS = int(_env_number("EXTRACT_MAX_COMPLETION_TOKENS", 64000))
+EXTRACT_LEGACY_COMPLETION_TOKENS = 32000        # used only if the model refuses the larger number
+EXTRACT_FIRST_TRY_SECONDS = _env_number("EXTRACT_FIRST_TRY_SECONDS", 600)     # as before
+EXTRACT_RETRY_SECONDS = _env_number("EXTRACT_RETRY_SECONDS", 1200)
+# "" = the model's own default. Set EXTRACT_REASONING_EFFORT=low on Railway to read every
+# submission in the faster mode from the start.
+EXTRACT_REASONING_EFFORT = (os.environ.get("EXTRACT_REASONING_EFFORT", "") or "").strip().lower()
+EXTRACT_RETRY_REASONING_EFFORT = "low"
+
+
+class ExtractionReplyError(Exception):
+    """The model gave no usable answer to the main extraction call. The text is for the user."""
+
+
+def _openai_error(name):
+    """An exception class of the installed OpenAI library, or an empty tuple if it has none."""
+    try:
+        import openai as _lib
+        cls = getattr(_lib, name, None)
+        return cls if isinstance(cls, type) else ()
+    except Exception:
+        return ()
+
+
+def _reply_usage(response):
+    """(completion tokens, of which reasoning) from a reply, or (None, None)."""
+    try:
+        usage = getattr(response, "usage", None)
+        total = getattr(usage, "completion_tokens", None)
+        details = getattr(usage, "completion_tokens_details", None)
+        return total, getattr(details, "reasoning_tokens", None)
+    except Exception:
+        return None, None
+
+
+def _main_extraction_reply(messages, what="", progress=None):
+    """Send the main extraction request and return (text, finish_reason).
+
+    One read at the model's usual effort; if that comes back empty, cut off or late, one more
+    read at low reasoning effort with a longer wait. Raises ExtractionReplyError, worded for
+    the person at the screen, when neither read produces a complete answer."""
+    def _say(msg):
+        if progress:
+            try:
+                progress(msg)
+            except Exception:
+                pass
+
+    first_effort = EXTRACT_REASONING_EFFORT
+    steps = [dict(effort=first_effort, seconds=EXTRACT_FIRST_TRY_SECONDS)]
+    if first_effort != EXTRACT_RETRY_REASONING_EFFORT:
+        steps.append(dict(effort=EXTRACT_RETRY_REASONING_EFFORT, seconds=EXTRACT_RETRY_SECONDS))
+    else:
+        steps[0]["seconds"] = EXTRACT_RETRY_SECONDS
+
+    timeout_err = _openai_error("APITimeoutError")
+    bad_request = _openai_error("BadRequestError")
+    transient = tuple(c for c in (_openai_error("RateLimitError"), _openai_error("APIConnectionError"),
+                                  _openai_error("InternalServerError")) if c)
+    problems = []
+    for n, step in enumerate(steps, 1):
+        kwargs = dict(model=GPT_MODEL, messages=messages, response_format={"type": "json_object"},
+                      max_completion_tokens=EXTRACT_MAX_COMPLETION_TOKENS)
+        if step["effort"]:
+            kwargs["reasoning_effort"] = step["effort"]
+        if n > 1:
+            mins = max(1, int(round(step["seconds"] / 60)))
+            _say(f"Large submission: the first read {problems[-1]}. Reading it again in a faster mode "
+                 f"(up to {mins} more minute{'s' if mins != 1 else ''})")
+        response, sent, transient_left = None, 0, 1
+        while response is None and sent < 4:
+            sent += 1
+            # No automatic resend: a request that ran out of time is not sent again as it was.
+            client = _get_openai_client().with_options(timeout=_openai_timeout_for(step["seconds"]), max_retries=0)
+            _desc = (f"effort={kwargs.get('reasoning_effort') or 'model default'}, "
+                     f"max_completion_tokens={kwargs['max_completion_tokens']}, wait up to {step['seconds']:.0f}s")
+            logger.info(f"Main extraction read {n} of {len(steps)}: {_desc}")
+            try:
+                response = client.chat.completions.create(**kwargs)
+            except Exception as e:
+                text = str(e)
+                if timeout_err and isinstance(e, timeout_err):
+                    logger.warning(f"Main extraction read {n}: no reply within {step['seconds']:.0f}s")
+                    _m = max(1, int(round(step["seconds"] / 60)))
+                    problems.append(f"took longer than {_m} minute{'s' if _m != 1 else ''}")
+                    break
+                if bad_request and isinstance(e, bad_request) and "reasoning" in text.lower() and "reasoning_effort" in kwargs:
+                    logger.warning(f"Main extraction read {n}: model refused reasoning_effort ({text[:200]}); resending without it")
+                    kwargs.pop("reasoning_effort")
+                    continue
+                if (bad_request and isinstance(e, bad_request) and ("max_completion_tokens" in text or "max_tokens" in text)
+                        and kwargs["max_completion_tokens"] > EXTRACT_LEGACY_COMPLETION_TOKENS):
+                    logger.warning(f"Main extraction read {n}: model refused max_completion_tokens="
+                                   f"{kwargs['max_completion_tokens']} ({text[:200]}); resending with {EXTRACT_LEGACY_COMPLETION_TOKENS}")
+                    kwargs["max_completion_tokens"] = EXTRACT_LEGACY_COMPLETION_TOKENS
+                    continue
+                if transient and isinstance(e, transient) and transient_left:
+                    transient_left -= 1
+                    logger.warning(f"Main extraction read {n}: {type(e).__name__} ({text[:200]}); resending once in 10s")
+                    time.sleep(_env_number("EXTRACT_RESEND_PAUSE_SECONDS", 10))
+                    continue
+                raise
+        if response is None:
+            if not problems or len(problems) < n:
+                problems.append("could not be sent")
+            continue
+
+        choice = response.choices[0]
+        text = choice.message.content or ""
+        finish = choice.finish_reason
+        used, thinking = _reply_usage(response)
+        logger.info(f"Main extraction read {n}: {len(text)} chars, finish_reason={finish}, "
+                    f"completion_tokens={used}, reasoning_tokens={thinking}")
+        if finish == "length":
+            allowance = kwargs["max_completion_tokens"]
+            problems.append(f"used its whole {allowance:,}-token allowance thinking and wrote nothing" if not text.strip()
+                            else f"ran out of its {allowance:,}-token allowance part-way through the answer")
+            continue
+        if not text.strip():
+            problems.append(f"came back empty (finish_reason={finish})")
+            continue
+        return text, finish
+
+    detail = "; ".join(f"read {i}: {p}" for i, p in enumerate(problems, 1))
+    raise ExtractionReplyError(
+        "The AI could not finish reading this submission" + (f" ({what})" if what else "") + ". "
+        + detail[:1].upper() + detail[1:] + ". Nothing was extracted. Click Extract & Analyze to try again.")
 
 
 # Keywords that indicate a page contains important quote data (high priority)
@@ -2765,6 +2923,7 @@ class ProposalExtractor:
         pdf_texts: list[dict],
         excel_data: list[dict],
         client_name: str,
+        progress=None,
     ) -> dict:
         """
         Use GPT to structure extracted text into a standardized insurance data format.
@@ -2845,9 +3004,9 @@ class ProposalExtractor:
         logger.info(f"Sending {len(combined_text)} chars to GPT for extraction")
 
         try:
-            response = _get_openai_client().chat.completions.create(
-                model=GPT_MODEL,
-                messages=[
+            # Room to answer, and a second read when the first runs out (see _main_extraction_reply).
+            result_text, finish_reason = _main_extraction_reply(
+                [
                     {"role": "system", "content": EXTRACTION_SYSTEM_PROMPT},
                     {
                         "role": "user",
@@ -2856,13 +3015,15 @@ class ProposalExtractor:
                         ),
                     },
                 ],
-                response_format={"type": "json_object"},
-                max_completion_tokens=32000,
+                what=f"{len(all_items)} file{'s' if len(all_items) != 1 else ''}, {len(combined_text):,} characters sent",
+                progress=progress,
             )
-
-            result_text = response.choices[0].message.content
-            finish_reason = response.choices[0].finish_reason
             logger.info(f"GPT response: {len(result_text)} chars, finish_reason={finish_reason}")
+            if progress:
+                try:
+                    progress("Checking forms, schedules and premiums against the quotes...")
+                except Exception:
+                    pass
 
             data = json.loads(result_text)
             data["client_name"] = client_name
@@ -3583,9 +3744,12 @@ TEXT:
 
             return data
 
+        except ExtractionReplyError as e:
+            logger.error(f"Main extraction gave no usable answer: {e}")
+            return {"error": str(e)}
         except json.JSONDecodeError as e:
             logger.error(f"GPT returned invalid JSON: {e}")
-            return {"error": f"Failed to parse extraction results: {e}"}
+            return {"error": f"The AI's answer could not be read ({e}). Click Extract & Analyze to try again."}
         except Exception as e:
             logger.error(f"GPT extraction failed: {e}\n{traceback.format_exc()}")
             return {"error": f"AI extraction failed: {e}\n\nTraceback:\n{traceback.format_exc()}"}
