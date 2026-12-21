@@ -2348,6 +2348,10 @@ def generate_information_summary(doc, data):
     # If designated_premises covers >=50% of property locations, GL likely covers all
     if designated_premises and prop_loc_count > 0 and len(designated_premises) >= prop_loc_count * 0.5:
         liab_loc_count = max(liab_loc_count, prop_loc_count)
+    # The GL quote's own Schedule of Locations, read from the quote, is the count.
+    _gl_sched_rows = _gl_premises_schedule(gl_cov)
+    if _gl_sched_rows:
+        liab_loc_count = len(_gl_sched_rows)
     
     # Calculate UNIQUE total location count
     # When SOV is available, it is the AUTHORITATIVE source for location count
@@ -2727,6 +2731,30 @@ def _gl_location_id(loc_id):
     if m:
         return "loc" + m.group(1)
     return "loc1" if t in ("primary", "main") else t
+
+
+def _gl_premises_schedule(gl_cov):
+    """Rows of the GL quote's own Schedule of Locations, when gl_premises_audit read it from the
+    quote ([{number, address, city, state, zip}]); [] otherwise. When present it is the list of
+    hotels the liability quote covers and no count rule may add to it (Downtown Ocala LLC, Dec
+    21 2026: the Southlake quote scheduled one of the account's two hotels and the Holiday Inn
+    Express, on the property schedule only, still got a Liability tick)."""
+    rows = gl_cov.get("premises_schedule") if isinstance(gl_cov, dict) else None
+    if not isinstance(rows, list):
+        return []
+    return [r for r in rows if isinstance(r, dict) and str(r.get("address") or "").strip()]
+
+
+def _same_premises(addr1, addr2):
+    """Two normalized street addresses name the same premises. Stricter than _fuzzy_addr_match:
+    when both carry a house number the numbers must be equal, so 1547 and 1551 Bear Creek Pike
+    stay two hotels."""
+    if not addr1 or not addr2:
+        return False
+    m1, m2 = re.match(r"^(\d+)\b", addr1), re.match(r"^(\d+)\b", addr2)
+    if m1 and m2 and m1.group(1) != m2.group(1):
+        return False
+    return _fuzzy_addr_match(addr1, addr2)
 
 
 def _normalize_city(s):
@@ -3222,6 +3250,34 @@ def generate_locations(doc, data):
                        f"(>=50%) -- marking all property locations as GL-covered")
             liability_addr_keys.update(property_addr_keys)
     
+    # --- THE GL QUOTE'S OWN SCHEDULE OF LOCATIONS DECIDES (Downtown Ocala LLC, Dec 21 2026) ---
+    # When gl_premises_audit read the quote's location schedule, a hotel gets a Liability tick
+    # only if it is on that list. The count rules above (blanket GL, sparse data, >=50%) are for
+    # quotes whose list is not in the PDF; here it is, so their result is replaced.
+    _gl_sched_rows = _gl_premises_schedule(gl_cov)
+    _gl_sched_streets = [(_normalize_addr(_r.get("address", "")), _normalize_state(_r.get("state", "")))
+                         for _r in _gl_sched_rows]
+
+    def _on_gl_schedule(addr_norm, state_norm=""):
+        return any(_same_premises(addr_norm, _s) and (not state_norm or not _st or state_norm == _st)
+                   for _s, _st in _gl_sched_streets)
+
+    if _gl_sched_rows:
+        _sched_keys = set()
+        for _r in _gl_sched_rows:
+            _sched_keys.add(_normalize_addr(_r.get("address", "")) + "|" + _normalize_city(_r.get("city", ""))
+                            + "|" + _normalize_state(_r.get("state", "")))
+        for loc in (sov_data.get("locations", []) if sov_data else []) + locations:
+            if not isinstance(loc, dict):
+                continue
+            _ln, _ls = _normalize_addr(loc.get("address", "")), _normalize_state(loc.get("state", ""))
+            if _on_gl_schedule(_ln, _ls):
+                _sched_keys.add(_ln + "|" + _normalize_city(loc.get("city", "")) + "|" + _ls)
+        _dropped = sorted(k for k in property_addr_keys if k in liability_addr_keys and k not in _sched_keys)
+        logger.info(f"Schedule of Locations - the GL quote's own schedule lists {len(_gl_sched_rows)} location(s); "
+                    f"Liability ticks follow it. Not on it: {_dropped}")
+        liability_addr_keys = _sched_keys
+
     # --- Build master location list ---
     # _fuzzy_addr_match is now a module-level function (used by both generate_locations and generate_information_summary)
     
@@ -3348,6 +3404,9 @@ def generate_locations(doc, data):
         """Check if addr_key is in liability_addr_keys, with fuzzy address matching."""
         if addr_key in _gl_missing_loc_keys or _gl_not_listed(addr_key):
             return False
+        if _gl_sched_rows:
+            _kp = addr_key.split("|")
+            return _on_gl_schedule(_kp[0], _kp[2] if len(_kp) == 3 else "")
         if addr_key in liability_addr_keys:
             return True
         # Fuzzy match: compare the street portion of the addr_key against all liability keys
@@ -3791,6 +3850,10 @@ def generate_locations(doc, data):
                     _normalize_state(_ml.get("state", "")))
             if _mlk in _gl_missing_loc_keys or _gl_not_listed(_mlk):
                 _ml["on_liability"] = False
+    if _gl_sched_rows:
+        for _ml in master_locations:
+            _ml["on_liability"] = _on_gl_schedule(_normalize_addr(_ml.get("address", "")),
+                                                  _normalize_state(_ml.get("state", "")))
     for ml in master_locations:
         if ml["name"] and ml["name"] == ml["name"].upper() and len(ml["name"]) > 2:
             ml["name"] = _proper_case(ml["name"])

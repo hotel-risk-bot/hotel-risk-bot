@@ -3863,6 +3863,18 @@ TEXT:
             except Exception as _as_err:
                 logger.warning(f"Auto schedule check failed (non-fatal): {_as_err}")
 
+            # GL LOCATION SCHEDULE (Dec 21 2026): when the liability quote prints its own
+            # Schedule of Locations, that list decides which hotels get a Liability tick.
+            # See gl_premises_audit.py for the why (Downtown Ocala / Anchor of Ocala).
+            try:
+                from gl_premises_audit import run_gl_premises_audit
+                _gp = run_gl_premises_audit(
+                    data, [{"filename": it.get("filename", ""), "text": it.get("text", "")} for it in all_items])
+                if _gp:
+                    logger.info(f"GL location schedule read for {len(_gp)} coverage(s)")
+            except Exception as _gp_err:
+                logger.warning(f"GL location schedule check failed (non-fatal): {_gp_err}")
+
             # PREMIUM RECONCILIATION (Oct 12 2026): each coverage's premium / taxes / total
             # must agree with the figures printed on its own quote, and a line printed inside
             # another quote (Berkley's EPL coverage part inside the GL premium) is carved out
