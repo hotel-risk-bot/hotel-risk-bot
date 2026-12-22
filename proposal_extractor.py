@@ -367,7 +367,8 @@ def _create_with_room(label=None, progress=None, limits=None, **kwargs):
         reply, sent, transient_left = None, 0, 1
         while reply is None and sent < 5:
             sent += 1
-            logger.info(f"{label} read {n} of {len(steps)}: effort={kw.get('reasoning_effort') or 'model default'}, "
+            logger.info(f"{label} read {n} of {len(steps)}: model={kw.get('model') or 'unset'}, "
+                        f"effort={kw.get('reasoning_effort') or 'model default'}, "
                         f"max_completion_tokens={kw['max_completion_tokens']}, "
                         f"answer must start within {step['think']:.0f}s and finish within {step['total']:.0f}s"
                         + (f", service_tier={kw['service_tier']}" if kw.get("service_tier") else ""))
