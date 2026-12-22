@@ -423,6 +423,7 @@ AS_TERRORISM = {
 
 def base(named_insured="Sample Hospitality, LLC"):
     return {
+        "client_name": named_insured,          # typed on the upload screen
         "client_info": {"named_insured": named_insured, "dba": "Sample Inn and Suites", "effective_date": "12/23/2026"},
         "locations": [{"number": "1", "name": "Sample Inn", "address": "1100 N Sample St", "city": "Tulare",
                        "state": "CA", "zip": "93274"}],
@@ -606,6 +607,22 @@ d["coverages"]["terrorism"] = copy.deepcopy(AS_TERRORISM)
 named = [ITEMS[0], {"filename": FNAME, "text": QUOTE.replace("Named Insureds (if applicable).", "Named Insureds: Sample Hospitality, LLC")}]
 check(not any("REVIEW REQUIRED" in n for n in aa.run_active_assailant_pass(d, named)), "no flag when the client is on the quote")
 
+# The model can take the quote's own Named Insured into the proposal's names (the live run of the
+# quote by itself returned client_info.named_insured "WS Management Inc"). That is not the client.
+d = base()
+d["client_info"]["named_insured"] = "Riverbend Management Inc"
+d["named_insureds"] = [{"name": "Riverbend Management Inc"}, {"name": "Sample Hospitality, LLC"}]
+d["coverages"]["terrorism"] = copy.deepcopy(AS_TERRORISM)
+check(any("REVIEW REQUIRED" in n and "names Riverbend Management Inc as Named Insured" in n
+          for n in aa.run_active_assailant_pass(d, ITEMS)), "still flagged when only this quote supplies that name")
+d = base()
+d["named_insureds"] = [{"name": "Riverbend Management Inc"}]
+d["coverages"]["terrorism"] = copy.deepcopy(AS_TERRORISM)
+both = [{"filename": "Sample GL Quote.pdf", "text": "COMMERCIAL GENERAL LIABILITY\nNamed Insured: Riverbend Management Inc and Sample Hospitality, LLC"},
+        ITEMS[1]]
+check(not any("REVIEW REQUIRED" in n for n in aa.run_active_assailant_pass(d, both)),
+      "no flag when another quote in the upload carries that name too")
+
 # h. two quote options: Option 1 is the line, the other is named
 d = base("Riverbend Management Inc")
 no = aa.run_active_assailant_pass(d, [{"filename": FNAME, "text": two}])
@@ -639,6 +656,16 @@ check(["Active Assailant", BEAZLEY, "$7,650.00"] in [r[:3] for r in summ] and no
       f"Premium Summary names the line: {summ}")
 j = next((n for n, (k, v) in enumerate(b) if k == "P" and v == f"Active Assailant — {BEAZLEY}"), None)
 check(j is not None and b[j + 3][1] == "☐  Fully completed application form prior to binding.", "its subjectivities print under Active Assailant")
+# a policy period the quote leaves open is not printed; one with dates is
+d["coverages"]["active_assailant"]["policy_period"] = "From: (TBD) To: (TBD)"
+bt = blocks(d)
+it = next(n for n, (k, v) in enumerate(bt) if k == "P" and v == "Active Assailant Coverage")
+check("Policy Period" not in [r[0] for r in table_after(bt, "Coverage Summary", it)]
+      and not any("TBD" in p for p in paragraphs(bt)), "an open policy period is left off the Coverage Summary")
+d["coverages"]["active_assailant"]["policy_period"] = "12/23/2026 - 12/23/2027"
+bt = blocks(d)
+check(["Policy Period", "12/23/2026 - 12/23/2027"] in table_after(bt, "Coverage Summary", it), "a dated policy period prints")
+d["coverages"]["active_assailant"].pop("policy_period")
 # ticked Optional on the review screen: listed as optional, and it keeps its section because it is a quote
 d["coverages"]["active_assailant"]["optional"] = True
 bo = blocks(d)
