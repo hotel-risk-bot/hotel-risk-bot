@@ -42,6 +42,27 @@ How it works (deterministic, no AI call):
 
 Nothing changes when a quote prints no total or no coverage is close enough to its figures.
 HotelBound property quotes are skipped (hotelbound_quote.py owns those numbers).
+
+The all-in figure is the highest one the quote prints for that premium (Dec 22 2026):
+The check lowered two totals the model had read correctly.
+  * WG Hotel, Kinsale 5M excess. The wholesaler's cover page prints Premium $29,402.00 + Policy
+    Fee $1,000.00 + Carrier Policy Fee $250.00 + Surplus Lines Tax $882.06 + Stamping Office
+    Fee $20.00 = Grand Total $31,554.06, with the terrorism column's "Additional Taxes $44.10"
+    printed among those lines. Kinsale's own page prints $29,402 + $250 = Total Amount Due
+    $29,652. The fee lines on the cover page did not add up as a run (the $44.10 is in the
+    way), so only Kinsale's subtotal counted as a full set and the proposal showed $29,652,
+    $1,902.06 low. Now the fee lines between a premium and an all-in total may add up as a
+    subset, and for one premium the set with the higher total wins.
+  * Downtown Ocala, Southlake package. Page 1 prints Total General Liability Premium
+    $67,078.00 + Total Liquor Liability Premium $6,096.00 = Total Package Premium $73,174.00,
+    then Broker Fee $1,250.00, Surplus Lines Tax $3,614.80, Stamping Fee $21.95, Total Package
+    Cost $78,060.75. The model returned the package on the GL line ($69,300 premium after
+    EPLI, $74,186.75 total). The check matched it to the GL part alone ($67,078 / $70,411.77),
+    because the EPLI line sits inside the GL part and was not seen as inside the package, and
+    the liquor part and the broker fee left the proposal: $7,648.98 short. Now a line inside a
+    part is inside the package, and a host matched to one part of a package is given the
+    package figures: every other part that is its own coverage is taken out at its own printed
+    total, a part with no coverage of its own stays on the host, and the review note says so.
 """
 
 import logging
@@ -104,6 +125,17 @@ _GENERIC_CARRIER_WORDS = {
     "assurance", "indemnity", "casualty", "underwriters", "syndicate", "es", "excess", "us",
     "usa", "america", "american", "mutual", "fire", "general", "property", "risk", "a", "an",
 }
+
+# The parts of a liability package, by the words of their premium line ("Total Liquor Liability
+# Premium"). Only these may ride on a general liability host when they have no coverage of
+# their own; a package with any other part (property, an unreadable label) is left alone.
+_COMPONENT_BASES = (
+    (re.compile(r"\bliquor\b", re.IGNORECASE), "liquor_liability"),
+    (_EPL_RE, "epli"),
+    (re.compile(r"\b(hired|non[\s\-]?owned)\b", re.IGNORECASE), "hired_non_owned_auto"),
+    (re.compile(r"\bemployee\s+benefits?\b", re.IGNORECASE), "employee_benefits"),
+    (re.compile(r"\bgeneral\s+liability\b", re.IGNORECASE), "general_liability"),
+)
 
 _TOL = {"triple": 0.10, "pair": 0.05, "total": 0.03}
 _RANK = {"triple": 0, "pair": 1, "total": 2}
@@ -266,6 +298,20 @@ def _printed_entries(value, amounts):
     return [a for a in amounts if abs(a["value"] - value) < 0.005]
 
 
+def _fees_add_up(values, target):
+    """True when some of the fee / tax lines add up to the target. A wholesaler's cover page
+    with a second column (terrorism) prints that column's tax among the fee lines, so the run
+    of lines between the premium and the Grand Total is a few cents-exact lines too many."""
+    cents = [int(round(v * 100)) for v in values if v > 0]
+    want = int(round(target * 100))
+    if want <= 0 or not (2 <= len(cents) <= 12):
+        return False
+    sums = {0}
+    for c in cents:
+        sums |= {x + c for x in sums if x + c <= want + 2}
+    return any(abs(x - want) <= 2 for x in sums if x)
+
+
 def _figure_sets(amounts):
     """Candidate figure sets printed in one file:
     triple  premium + taxes/fees = total, every figure printed (a "Total ... Taxes and Fees"
@@ -298,13 +344,16 @@ def _figure_sets(amounts):
             if hit is None:
                 lo, hi = sorted((p["order"], t["order"]))
                 between = [a for a in amounts if lo < a["order"] < hi]
-                fees = round(sum(a["value"] for a in between if a["kind"] == "f"), 2)
+                fee_lines = [a["value"] for a in between if a["kind"] == "f"]
+                fees = round(sum(fee_lines), 2)
                 tria = round(sum(a["value"] for a in between if a["kind"] == "X"
                                  and not _NOT_INCLUDED_RE.search(a["context"] or "")), 2)
                 if fees and abs(p["value"] + fees - t["value"]) <= 0.02:
                     hit = (p["value"], fees)
                 elif fees and tria and abs(p["value"] + tria + fees - t["value"]) <= 0.02:
                     hit = (round(p["value"] + tria, 2), fees)
+                elif t["kind"] == "T" and _fees_add_up(fee_lines, t["value"] - p["value"]):
+                    hit = (p["value"], round(t["value"] - p["value"], 2))
             if hit is not None:
                 _add("triple", hit[0], hit[1], t["value"])
     for t in T:
@@ -366,16 +415,63 @@ class _FileFigures:
             self._blocks[P] = out
         return self._blocks[P]
 
-    def inside(self, value, P):
-        """'block' when the amount is one of the items adding up to premium P, 'no' when P has
-        such items and the amount is not among them, 'unverified' when P has none."""
+    def inside(self, value, P, _depth=0):
+        """'block' when the amount is one of the items adding up to premium P (or to one of
+        the parts that add up to P), 'no' when P has such items and the amount is not among
+        them, 'unverified' when P has none."""
         bl = self.blocks(P)
         if not bl:
             return "unverified"
         for b in bl:
             if any(abs(e["value"] - value) < 0.005 for e in b):
                 return "block"
+        if _depth < 2:
+            # inside one of the parts that add up to P (EPLI inside the GL part of a package)
+            for b in bl:
+                for e in b:
+                    if (e["kind"] == "P" and e["value"] > value and self.blocks(e["value"])
+                            and self.inside(value, e["value"], _depth + 1) == "block"):
+                        return "block"
         return "no"
+
+    def own_total(self, premium):
+        """The all-in total printed for this premium on its own (premium + its fee and tax
+        lines), or None."""
+        ts = [s["T"] for s in self.sets if s["mode"] == "triple" and s["P"] is not None
+              and abs(s["P"] - premium) < 0.005]
+        return max(ts) if ts else None
+
+    def package_of(self, s):
+        """(package set, the other parts) when premium s["P"] is one of the printed premiums
+        that add up to a larger printed premium with its own all-in total (Southlake page 1:
+        Total General Liability Premium + Total Liquor Liability Premium = Total Package
+        Premium ... Total Package Cost). (s, the parts) when s is that larger premium itself.
+        None when the file prints no such package."""
+        if s.get("P") is None:
+            return None
+        best = None
+        for a in self.amounts:
+            if a["kind"] != "P" or a["value"] <= s["P"] + 0.005:
+                continue
+            for b in self.blocks(a["value"]):
+                if not all(e["kind"] == "P" for e in b):
+                    continue
+                if not any(abs(e["value"] - s["P"]) < 0.005 for e in b):
+                    continue
+                tops = [x for x in self.sets if x["mode"] == "triple" and x["P"] is not None
+                        and abs(x["P"] - a["value"]) < 0.005]
+                if not tops:
+                    continue
+                top = max(tops, key=lambda x: x["T"])
+                if best is None or top["T"] > best[0]["T"]:
+                    best = (top, [e for e in b if abs(e["value"] - s["P"]) >= 0.005])
+        if best is not None:
+            return best
+        if s.get("mode") == "triple":
+            for b in self.blocks(s["P"]):
+                if all(e["kind"] == "P" for e in b):
+                    return (s, list(b))
+        return None
 
     def has_own_set(self, value):
         return any(s["P"] is not None and abs(s["P"] - value) < 0.005 for s in self.sets)
@@ -567,6 +663,61 @@ def split_embedded_epli(data, items):
     return notes
 
 
+# --------------------------------------------------------------------------- packages
+
+def _component_base(entry):
+    """Which coverage a package part is, from the words of its premium line, or None."""
+    text = (entry.get("own") or "") + " " + (entry.get("label") or "")
+    for rx, base in _COMPONENT_BASES:
+        if rx.search(text):
+            return base
+    return None
+
+
+def _package_plan(covs, ff, h, parts, attributed, parts_include_host):
+    """What becomes of the other parts of the package host h belongs to.
+    Returns ([(coverage key, its printed premium)] to take out of the host, the parts that stay
+    on the host), or None when a part cannot be placed: it is not a liability part, it is
+    printed as optional, or a coverage of that kind exists with other figures or from another
+    carrier. On None the caller leaves the host on the figures it was matched to."""
+    host = covs[h]
+    hb = _base_key(h)
+    take, stay, own_seen = [], [], False
+    for e in parts:
+        base = _component_base(e)
+        if base is None:
+            return None
+        if base == hb:
+            if parts_include_host and not own_seen:
+                own_seen = True      # the host's own part of the package
+                continue
+            return None
+        if not _can_carry(h, base) or _NOT_INCLUDED_RE.search(e.get("context") or ""):
+            return None
+        same = [k for k, c in covs.items() if isinstance(c, dict) and k != h and _base_key(k) == base]
+        if not same:
+            stay.append(e)
+            continue
+        hit = None
+        for k in same:
+            c = covs[k]
+            carrier = str(c.get("carrier") or "").strip()
+            ours = (k in attributed or not carrier
+                    or _carrier_tokens(carrier) == _carrier_tokens(host.get("carrier")))
+            own_t = ff.own_total(e["value"])
+            figures = (_num(c.get("premium")), _num(c.get("total_premium")))
+            if ours and (abs(figures[0] - e["value"]) <= 0.5
+                         or (own_t and any(abs(f - own_t) <= 0.5 for f in figures))):
+                hit = k
+                break
+        if hit is None:
+            return None
+        take.append((hit, e["value"]))
+    if parts_include_host and not own_seen:
+        return None
+    return take, stay
+
+
 # --------------------------------------------------------------------------- reconciliation
 
 def run_premium_reconciliation(data, items):
@@ -623,6 +774,7 @@ def run_premium_reconciliation(data, items):
 
     candidates.sort(key=lambda x: x[0])
     used_hosts, carved_done = set(), set()
+    unplaced = {}   # file name -> (file, package set) when a package's parts could not be placed
     for score, ff, h, s, carved, host_had_carved in candidates:
         if h in used_hosts or h in carved_done:
             continue
@@ -631,6 +783,28 @@ def run_premium_reconciliation(data, items):
             continue
         carved = [c for c in carved if c not in carved_done and c not in used_hosts]
         attributed = _attributed(covs, ff)
+        # A host matched to one part of a package takes the package's figures: the quote's
+        # all-in total is the package total (broker fee included), not the part's subtotal.
+        stays, part_premium = [], {}
+        pkg = ff.package_of(s)
+        if pkg is not None:
+            plan = _package_plan(covs, ff, h, pkg[1], attributed, pkg[0] is s)
+            if plan is None:
+                unplaced[ff.fname] = (ff, pkg[0])     # checked once every host is done
+            else:
+                unplaced.pop(ff.fname, None)
+            if plan is not None:
+                if pkg[0] is not s:
+                    logger.info(f"Premium check [{h}] '{ff.fname}': premium {s['P']} is one part of the "
+                                f"package {pkg[0]['P']} -> {pkg[0]['T']}; using the package figures")
+                s = pkg[0]
+                for k, printed_p in plan[0]:
+                    if k in carved_done or k in used_hosts:
+                        continue
+                    part_premium[k] = printed_p
+                    if k not in carved:
+                        carved.append(k)
+                stays = plan[1]
         # Another main line priced in this same quote -> package: keep the model's allocation,
         # only carve.
         others = [m for m in attributed if m != h and m not in carved
@@ -645,11 +819,20 @@ def run_premium_reconciliation(data, items):
         c_prem = c_tot = 0.0
         for ck in carved:
             c = covs[ck]
-            cp = round(_num(c.get("premium")), 2)
+            cp = round(part_premium.get(ck, _num(c.get("premium"))), 2)
             ct = round(_num(c.get("total_premium")), 2)
             if not (ct >= cp and _printed_entries(ct, ff.amounts) and ct < s["T"]):
                 ct = cp
+            own_t = ff.own_total(cp)     # a part printed with its own fee and tax lines
+            if own_t is not None and cp < own_t < s["T"]:
+                ct = round(own_t, 2)
             c["premium"], c["total_premium"], c["taxes_fees"] = cp, ct, round(ct - cp, 2)
+            if not str(c.get("carrier") or "").strip():   # a part of this carrier's package
+                c["carrier"] = host.get("carrier") or ""
+                for fld in ("carrier_admitted", "am_best_rating"):
+                    if host.get(fld) not in (None, "") and c.get(fld) in (None, ""):
+                        c[fld] = host[fld]
+                c.setdefault("_source_file", ff.fname)
             c["optional"] = False
             c["carved_from"] = h
             c["carved_note"] = (f"Part of the {host.get('carrier') or ''} {_label(h)} quote "
@@ -691,10 +874,21 @@ def run_premium_reconciliation(data, items):
             "extracted_premium": round(old_p, 2), "extracted_total": round(old_t, 2),
             "carved": carved_rows,
         }
+        stay_rows = [{"label": _label(_component_base(e) or "other"), "premium": e["value"],
+                      "total_premium": ff.own_total(e["value"])} for e in stays]
+        if stay_rows:
+            host["premium_check"]["included_parts"] = stay_rows
         logger.info(f"Premium check [{h}] '{ff.fname}' ({host['premium_check']['mode']}): premium "
                     f"{old_p} -> {new_p}, total {old_t} -> {new_t}, carved {carved_rows}")
-        if not changed and not carved_rows:
+        if not changed and not carved_rows and not stay_rows:
             continue
+        stay_txt = ""
+        if stay_rows:
+            bits = [f"{r['label']} part ({_money(r['premium'])} premium"
+                    + (f", {_money(r['total_premium'])} with its fee and tax)" if r["total_premium"] else ")")
+                    for r in stay_rows]
+            stay_txt = (f" {_label(h)} includes the {' and the '.join(bits)} of that quote, which has "
+                        f"no line of its own. If you add one, take its total off {_label(h)}.")
 
         if s["mode"] == "triple":
             printed = (f"prints premium {_money(s['P'])} + taxes/fees {_money(s['F'])} = "
@@ -710,13 +904,33 @@ def run_premium_reconciliation(data, items):
                     f"shows as its own line, so {_label(h)} carries {_money(new_t)} "
                     f"({_money(new_p)} premium); together they equal {_money(together)}"
                     f"{'' if package else ', the printed total'}. Removing the separate line gives "
-                    f"its premium back to {_label(h)}.")
-        else:
+                    f"its premium back to {_label(h)}.{stay_txt}")
+        elif changed:
             note = (f"Premium check: {_label(h)} set to {_money(new_t)} total "
                     f"({_money(new_p)} premium); '{ff.fname}' {printed}. "
-                    f"The extraction had {_money(old_t)} total ({_money(old_p)} premium).")
+                    f"The extraction had {_money(old_t)} total ({_money(old_p)} premium).{stay_txt}")
+        else:
+            note = f"Premium check: '{ff.fname}' {printed}.{stay_txt}"
         notes.append(note)
         _add_warning(data, note)
+
+    # A package whose parts could not be placed (a property part, a liquor line from another
+    # carrier ...) keeps the figures it was matched to. When the lines read from that quote
+    # come to less than its printed package total, say so: a part or the broker fee is not on
+    # the proposal (Downtown Ocala printed $7,648.98 short without a word).
+    for fname, (ff, top) in unplaced.items():
+        keys = [k for k in _attributed(covs, ff) if isinstance(covs.get(k), dict)]
+        carried = round(sum(max(_num(covs[k].get("total_premium")), _num(covs[k].get("premium")))
+                            for k in keys), 2)
+        gap = round(top["T"] - carried, 2)
+        if keys and gap > 1.0:
+            note = (f"REVIEW REQUIRED - '{fname}' prints a package total of {_money(top['T'])} "
+                    f"({_money(top['P'])} premium plus taxes and fees), but the lines read from it "
+                    f"({', '.join(_label(k) for k in keys)}) add up to {_money(carried)}, "
+                    f"{_money(gap)} less. Check that every part of that quote and its broker fee "
+                    f"are on the proposal.")
+            notes.append(note)
+            _add_warning(data, note)
 
     # An EPLI line split out of a GL quote that could not be carved (no figures matched) is
     # still inside the GL number - say so instead of silently double counting.
