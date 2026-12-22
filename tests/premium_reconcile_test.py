@@ -19,7 +19,7 @@ What is checked:
   * a line inside one part of a package is inside the package
   * a GL host matched to one part of a liability package takes the package figures; a part with
     its own coverage is taken out at its own printed total; a part without one stays on GL and
-    the review note says so
+    the review note says so (a Southlake package gets its liquor line from liquor_split.py)
   * what must not move: a carrier-only quote, a package with a property part, an optional part,
     a liquor line from another carrier, a higher total whose extra is not printed as fee lines,
     the Berkley case the module was written for
@@ -270,25 +270,40 @@ LIVE = {
     "model read the GL part only": (67078, 70411.77, {}),
     "model left the liquor part out": (63204, 66537.77, {}),
 }
+# Since the liquor split (liquor_split.py, Dec 22 2026) a Southlake package gets its liquor part as
+# its own line, so these runs now end on three lines that add up to Total Package Cost.
 for name, (p, t, extra) in LIVE.items():
     d = run(dict({"general_liability": gl(p, t)}, **extra), SL_TEXT)
-    check(fig(d, "general_liability") == (69300.0, 4886.75, 74186.75), f"{name}: GL {fig(d, 'general_liability')}")
+    check(fig(d, "general_liability") == (63204.0, 4583.78, 67787.78), f"{name}: GL keeps the broker fee: {fig(d, 'general_liability')}")
+    check(fig(d, "liquor_liability") == (6096.0, 302.97, 6398.97), f"{name}: liquor at its own printed figures: {fig(d, 'liquor_liability')}")
     check(fig(d, "epli") == (3874.0, 0, 3874.0), f"{name}: EPLI {fig(d, 'epli')}")
-    check(adds_to(d, "general_liability", "epli") == 78060.75, f"{name}: the lines add up to Total Package Cost")
-    check("liquor_liability" not in d["coverages"], f"{name}: no liquor line is invented")
+    check(adds_to(d, "general_liability", "liquor_liability", "epli") == 78060.75, f"{name}: the lines add up to Total Package Cost")
     pc = d["coverages"]["general_liability"]["premium_check"]
     check(pc["printed_total"] == 78060.75 and pc["printed_premium"] == 73174.0, f"{name}: checked against the package: {pc}")
-    check(pc.get("included_parts") == [{"label": "Liquor Liability", "premium": 6096.0, "total_premium": 6398.97}], f"{name}: {pc.get('included_parts')}")
-    notes = [w for w in d["warnings"] if w.startswith("Premium check")]
-    check(len(notes) == 1 and "includes the Liquor Liability part ($6,096.00 premium, $6,398.97 with its fee and tax)" in notes[0]
-          and "take its total off General Liability" in notes[0], f"{name}: the note says where the liquor part is: {notes}")
+    check("included_parts" not in pc, f"{name}: nothing left riding on GL")
+    check(d["coverages"]["liquor_liability"].get("carved_from") == "general_liability"
+          and "premium_check" not in d["coverages"]["liquor_liability"], f"{name}: liquor is taken out of GL, not matched on its own")
     check(not any(w.startswith("REVIEW REQUIRED") for w in d["warnings"]), f"{name}: no review flag: {d['warnings']}")
 
 d = run({"general_liability": gl(69202, 74088.75), "epli": {"carrier": SL, "premium": 3874, "total_premium": 3874},
          "cyber": {"carrier": SL, "premium": 98, "total_premium": 98}}, SL_TEXT)
-check(fig(d, "general_liability") == (69202.0, 4886.75, 74088.75), f"Dec 21 runs with cyber as its own line: {fig(d, 'general_liability')}")
-check(adds_to(d, "general_liability", "epli", "cyber") == 78060.75, "GL + EPLI + cyber = Total Package Cost")
+check(fig(d, "general_liability") == (63106.0, 4583.78, 67689.78), f"Dec 21 runs with cyber as its own line: {fig(d, 'general_liability')}")
+check(adds_to(d, "general_liability", "liquor_liability", "epli", "cyber") == 78060.75, "GL + liquor + EPLI + cyber = Total Package Cost")
 check(d["coverages"]["cyber"].get("carved_from") == "general_liability", "cyber is taken out of GL")
+
+# The same package from a carrier with no split rule: the liquor part has no line, so it stays on
+# GL and the review note says where it is.
+ACME = "Acme Specialty Insurance Company"
+ACME_TEXT = SL_TEXT.replace("SOUTHLAKE SPECIALTY INSURANCE COMPANY", "ACME SPECIALTY INSURANCE COMPANY")
+for name, (p, t) in {"package on the GL line": (73174, 78060.75), "GL part only": (67078, 70411.77)}.items():
+    d = run({"general_liability": gl(p, t, ACME)}, ACME_TEXT)
+    check(fig(d, "general_liability") == (73174.0, 4886.75, 78060.75), f"{name}: GL carries the package: {fig(d, 'general_liability')}")
+    check("liquor_liability" not in d["coverages"] and "epli" not in d["coverages"], f"{name}: no line is invented for another carrier")
+    pc = d["coverages"]["general_liability"]["premium_check"]
+    check(pc.get("included_parts") == [{"label": "Liquor Liability", "premium": 6096.0, "total_premium": 6398.97}], f"{name}: {pc.get('included_parts')}")
+    notes = [w for w in d["warnings"] if w.startswith("Premium check")]
+    check(len(notes) == 1 and "includes the Liquor Liability part ($6,096.00 premium, $6,398.97 with its fee and tax)" in notes[0]
+          and "take its total off General Liability" in notes[0], f"{name}: the note says where the liquor part is: {notes}")
 
 # ── the liquor part as its own line ──────────────────────────────────────────────────────────
 OWN = {
