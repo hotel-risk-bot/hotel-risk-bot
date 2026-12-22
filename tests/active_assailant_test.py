@@ -657,11 +657,20 @@ check(["Active Assailant", BEAZLEY, "$7,650.00"] in [r[:3] for r in summ] and no
 j = next((n for n, (k, v) in enumerate(b) if k == "P" and v == f"Active Assailant — {BEAZLEY}"), None)
 check(j is not None and b[j + 3][1] == "☐  Fully completed application form prior to binding.", "its subjectivities print under Active Assailant")
 # a policy period the quote leaves open is not printed; one with dates is
-d["coverages"]["active_assailant"]["policy_period"] = "From: (TBD) To: (TBD)"
-bt = blocks(d)
-it = next(n for n, (k, v) in enumerate(bt) if k == "P" and v == "Active Assailant Coverage")
-check("Policy Period" not in [r[0] for r in table_after(bt, "Coverage Summary", it)]
-      and not any("TBD" in p for p in paragraphs(bt)), "an open policy period is left off the Coverage Summary")
+# (both wordings came back from the live generator for the same quote, 14 minutes apart)
+for open_period in ("From: (TBD) To: (TBD)", "12 months; From: (TBD) To: (TBD)", "12/23/2026 to TBD",
+                    "To be determined", "12 months from a date to be advised"):
+    d["coverages"]["active_assailant"]["policy_period"] = open_period
+    bt = blocks(d)
+    it = next(n for n, (k, v) in enumerate(bt) if k == "P" and v == "Active Assailant Coverage")
+    rows = table_after(bt, "Coverage Summary", it)
+    check("Policy Period" not in [r[0] for r in rows] and not any(open_period in " ".join(r) for r in rows),
+          f"an open policy period is left off the Coverage Summary: {open_period!r}")
+    check(not any("TBD" in p for p in paragraphs(bt)), f"and prints nowhere else: {open_period!r}")
+for dated in ("12 months", "01/01/2027 - 01/01/2028", "23-Dec-2026 to 23-Dec-2027"):
+    d["coverages"]["active_assailant"]["policy_period"] = dated
+    got = dict((r[0], r[1]) for r in table_after(blocks(d), "Coverage Summary", it)[1:]).get("Policy Period", "")
+    check(got.lower() == dated.lower(), f"a stated period prints: {dated!r} -> {got!r}")
 d["coverages"]["active_assailant"]["policy_period"] = "12/23/2026 - 12/23/2027"
 bt = blocks(d)
 check(["Policy Period", "12/23/2026 - 12/23/2027"] in table_after(bt, "Coverage Summary", it), "a dated policy period prints")
