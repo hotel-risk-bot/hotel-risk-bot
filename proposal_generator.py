@@ -4363,6 +4363,10 @@ def _is_optional_placeholder(cov):
                    if k not in _OPTIONAL_INDICATION_KEYS and not str(k).startswith("_"))
 
 
+_OPEN_PERIOD_RE = re.compile(r"\bT\.?B\.?[DA]\.?\b|\bto be (?:determined|advised|confirmed|agreed)\b|\bnot (?:yet )?(?:stated|determined|set)\b",
+                             re.IGNORECASE)
+
+
 def generate_coverage_section(doc, data, coverage_key, display_name):
     """Generate a coverage section (Property, GL, Umbrella, WC, Auto)."""
     # Standard crime insuring clause names (fallback when GPT extraction is incomplete)
@@ -4430,9 +4434,11 @@ def generate_coverage_section(doc, data, coverage_key, display_name):
         carrier_rows.append(["Policy Form", cov["policy_form"]])
     
     # Add policy period if present
-    # A period the quote leaves open ("From: (TBD) To: (TBD)", Beazley, Dec 22 2026) is not printed.
+    # A period the quote leaves open is not printed (Beazley, Dec 22 2026). The model words it
+    # differently from run to run: "From: (TBD) To: (TBD)" at 3:14 pm, "12 months; From: (TBD)
+    # To: (TBD)" at 3:28 pm, so the test is the open marker, not the absence of a number.
     _pp = str(cov.get("policy_period") or "").strip()
-    if _pp and re.search(r"\d", _pp):
+    if _pp and re.search(r"\d", _pp) and not _OPEN_PERIOD_RE.search(_pp):
         carrier_rows.append(["Policy Period", _pp])
 
     # Program-template rows (program_templates.py: Starr property / PartnerRe umbrella)
