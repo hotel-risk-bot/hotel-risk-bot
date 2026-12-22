@@ -1702,6 +1702,16 @@ def _run_extraction(session_id):
                             f"first name='{locations[0].get('name', '')}', "
                             f"first tiv={locations[0].get('tiv', 0)}")
 
+        # Liability locations: when the GL quote printed its own Schedule of Locations and the
+        # account has hotels that are not on it, say so on the review screen (Downtown Ocala).
+        try:
+            from gl_premises_audit import locations_review_note
+            _ln = locations_review_note(merged_data)
+            if _ln:
+                logger.info(f"Review note: {_ln[:200]}")
+        except Exception as _ln_err:
+            logger.warning(f"Liability locations note skipped (non-fatal): {_ln_err}")
+
         session["extracted_data"] = merged_data
         session["status"] = "extracted"
         _set_session(session_id, session)
