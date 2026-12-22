@@ -574,6 +574,59 @@ def _epl_terms(ff, prem):
     return rows
 
 
+# Carriers whose EPLI section lists only the employment practices forms (Stefan, Dec 22 2026:
+# "for EPLI we just need those forms w Southlake"). On the Downtown Ocala package the model
+# returned the EPLI line with the package's whole forms list, 68 forms, more than the General
+# Liability section's own. The one EPLI form on that quote is EPL100 06 24, EPLI Coverage Form.
+_EPL_FORMS_ONLY_CARRIERS = ("southlake",)
+_EPL_FORM_NUMBER_RE = re.compile(r"\s*(EPL|PN0009|BR5027|BR5100EP)", re.IGNORECASE)
+_EXCLUSION_WORD_RE = re.compile(r"\bexclu", re.IGNORECASE)
+
+
+def _is_epl_form(form):
+    """An employment practices coverage form: an EPL form number, or a title that says
+    employment practices / EPLI and is not an exclusion (CG 21 47, Employment Related Practices
+    Exclusion, is a general liability form that takes the coverage out of the CGL)."""
+    if not isinstance(form, dict):
+        return False
+    if _EPL_FORM_NUMBER_RE.match(str(form.get("form_number") or "")):
+        return True
+    desc = str(form.get("description") or "")
+    return bool(_EPL_RE.search(desc)) and not _EXCLUSION_WORD_RE.search(desc)
+
+
+def _epl_forms_only(ep, gl, ff):
+    """Leave on an EPLI line that is part of a GL quote only its employment practices forms.
+    They are taken from the EPLI line's own list, else from the GL list, else from the quote's
+    Schedule of Forms. When none is found anywhere the list is left as it is. Returns the
+    number of forms kept, or None when nothing was changed."""
+    have = ep.get("forms_endorsements") if isinstance(ep.get("forms_endorsements"), list) else []
+    keep = [f for f in have if _is_epl_form(f)]
+    if not keep:
+        keep = [dict(f) for f in (gl.get("forms_endorsements") or []) if _is_epl_form(f)]
+    if not keep:
+        try:
+            from forms_schedule_audit import parse_forms_schedule
+            keep = [{"form_number": r.get("form_number", ""), "description": r.get("description", "")}
+                    for r in parse_forms_schedule(ff.text) if _is_epl_form(r)]
+        except Exception:
+            keep = []
+    if not keep:
+        return None
+    seen, out = set(), []
+    for f in keep:
+        key = re.sub(r"[^A-Z0-9]", "", str(f.get("form_number") or "").upper()) or id(f)
+        if key not in seen:
+            seen.add(key)
+            out.append(f)
+    if len(out) == len(have) and all(a is b for a, b in zip(out, have)):
+        return None
+    logger.info(f"EPLI forms: {len(have)} on the EPLI line -> {len(out)} employment practices form(s) "
+                f"({', '.join(str(f.get('form_number') or '') for f in out)[:120]})")
+    ep["forms_endorsements"] = out
+    return len(out)
+
+
 def split_embedded_epli(data, items):
     """Berkley and Southlake GL quotes carry an Employment(-Related) Practices Liability coverage
     part inside the GL premium. Stefan (Oct 12 2026): show it as its own EPLI line and take it
@@ -645,6 +698,8 @@ def split_embedded_epli(data, items):
                 epli_key = "epli"
                 logger.info(f"EPLI split: created epli from {gl_key} ({carrier}) premium {value} "
                             f"terms {terms} forms {len(epl_forms)}")
+            if any(c in carrier.lower() for c in _EPL_FORMS_ONLY_CARRIERS):
+                _epl_forms_only(covs[epli_key], gl, ff)
             # EPL rows now live in the EPLI section, not in the GL limits table
             for lk in ("limits", "additional_coverages", "optional_coverages"):
                 rows = gl.get(lk)
