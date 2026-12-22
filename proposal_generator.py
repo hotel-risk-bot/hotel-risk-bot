@@ -279,8 +279,9 @@ ACCOUNT_EXECUTIVES = {
         "phone": "O: 312-279-4865", "email": "monique.millerstewar@hubinternational.com"},
     "natalie_clements": {"role": "Account Manager - Hotel Franchise", "name": "Natalie Clements",
         "phone": "O: 312-429-2310", "email": "natalie.clements@hubinternational.com"},
-    "becca_hanes": {"role": "Account Manager - Hotel Franchise", "name": "Becca Hanes",
-        "phone": "O: 708-931-7815", "email": "becca.hanes@hubinternational.com"},
+    # Dec 22 2026 (Stefan): Julie Light added, Becca Hanes removed. No phone number given yet.
+    "julie_light": {"role": "Account Manager - Hotel Franchise", "name": "Julie Light",
+        "phone": "", "email": "julie.light@hubinternational.com"},
     "hayley_cohrs": {"role": "Account Manager - Hotel Franchise", "name": "Hayley Cohrs",
         "phone": "O: 312-429-2262\nM: 312-343-8186", "email": "hayley.cohrs@hubinternational.com"},
     "katherine_koska": {"role": "Account Manager - Hotel Franchise", "name": "Katherine Koska, CLCS",

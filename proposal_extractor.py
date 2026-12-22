@@ -525,6 +525,12 @@ BOILERPLATE_KEYWORDS = [
 _CRITICAL_PAGE_PATTERNS = (
     re.compile(r"LIMITS?\s+OF\s+LIABILITY\s*:\s*(?:USD|US\$|\$)\s*\d"),
     re.compile(r"RETROACTIVE\s+DATE\s*:\s*(?:\d{1,2}[/ ]|[A-Z]+\s+\d{1,2},?\s+\d{4})"),
+    # Beazley quote letters (Dec 22 2026, Cherry Hospitality / Deadly Weapons Protection): every
+    # page of the quote itself is headed "Beazley | <product> | Quote | Page N". The page naming the
+    # insurer and named insured scored -1 and the "Endorsements Effective at Inception" list -4, so
+    # both fell outside the text while 40 pages of specimen policy wording stayed in.
+    re.compile(r"\|\s*QUOTE\s*\|\s*PAGE\s+\d+"),
+    re.compile(r"ENDORSEMENTS\s+EFFECTIVE\s+AT\s+INCEPTION"),
 )
 
 
@@ -2410,6 +2416,27 @@ The JSON structure should be:
       "forms_endorsements": [],
       "subjectivities": []
     }},
+    "active_assailant": {{
+      "carrier": "Insurer name (e.g., Beazley Excess and Surplus Insurance, Inc.)",
+      "carrier_admitted": true or false,
+      "am_best_rating": "Rating",
+      "policy_form": "Policy form name and number (e.g., Deadly Weapons Protection Insurance Policy F00857 042022 ed.)",
+      "premium": 0,
+      "taxes_fees": 0,
+      "total_premium": 0,
+      "limits": [
+        {{"description": "Each Deadly Weapon Event", "limit": "$X"}},
+        {{"description": "Annual Aggregate", "limit": "$X"}}
+      ],
+      "deductibles": [
+        {{"description": "Each Deadly Weapon Event", "amount": "$X"}}
+      ],
+      "additional_coverages": [
+        {{"description": "Section or sublimit name (e.g. Medical Expenses, Accidental Death & Dismemberment, Counselling Services, Funeral Expenses, Business Interruption Extension)", "limit": "$X each person / $X each event / $X aggregate"}}
+      ],
+      "forms_endorsements": [],
+      "subjectivities": []
+    }},
     "crime": {{
       "carrier": "Carrier name (e.g., Federal Insurance Company for Chubb)",
       "carrier_admitted": true or false,
@@ -2511,7 +2538,8 @@ The JSON structure should be:
 }}
 
 IMPORTANT:
-- COVERAGE CLASSIFICATION: A standalone terrorism/TRIA policy is NOT general liability. If a document is from Lloyd's of London, AEGIS, or similar and covers ONLY terrorism/TRIA/certified acts of terrorism/active assailant, classify it as "terrorism" NOT "general_liability". General Liability covers bodily injury, property damage, personal & advertising injury with occurrence/aggregate limits. Terrorism covers certified/non-certified acts of terrorism. If a single policy bundles both, put the terrorism portion in "terrorism" and the GL portion in "general_liability".
+- COVERAGE CLASSIFICATION: A standalone terrorism/TRIA policy is NOT general liability. If a document is from Lloyd's of London, AEGIS, or similar and covers ONLY terrorism/TRIA/certified acts of terrorism (with or without an active assailant extension), classify it as "terrorism" NOT "general_liability". General Liability covers bodily injury, property damage, personal & advertising injury with occurrence/aggregate limits. Terrorism covers certified/non-certified acts of terrorism. If a single policy bundles both, put the terrorism portion in "terrorism" and the GL portion in "general_liability".
+- ACTIVE ASSAILANT / DEADLY WEAPONS PROTECTION: a standalone active assailant, active shooter or deadly weapons protection policy (Beazley "Deadly Weapons Protection", Lloyd's or McGowan "Active Assailant" / "Active Shooter") is coverage_type "active_assailant". It is NOT "terrorism", "workplace_violence", "crime" or "general_liability", even though the quote attaches TRIA / certified acts of terrorism notices. limits = the sum insured each deadly weapon event and the annual aggregate. deductibles = the deductible each event. additional_coverages = one row for each section or sublimit of the declarations with its amounts (Medical Expenses each person, Accidental Death & Dismemberment each person, Crisis Management Services, Counselling Services, Funeral Expenses, Business Interruption Extension). forms_endorsements = the policy form and every endorsement listed under "Endorsements Effective at Inception". subjectivities = each item printed under "Subjectivities". When the quote prints more than one Quote Option, use Option 1 and name the others in warnings. An active assailant extension INSIDE a terrorism and sabotage policy is not this coverage: it stays a limits row of "terrorism".
 - TERRORISM LIABILITY EXTENSION: Terrorism policies (AEGIS Terror Shield, Lloyd's terrorism and sabotage) often attach a liability endorsement with its OWN schedule, e.g. "General Liability Extension (Act of Terrorism, Act of Sabotage) (Claims Made and Reported)" with "Limit of Liability: USD 2,000,000 each and every Claim and in the aggregate", "Deductible: USD 5,000 each and every Claim", "Retroactive Date: 30 October 2026". It belongs to the terrorism coverage: fill terrorism.liability_extension and add a terrorism limits row "Terrorism Liability (General Liability Extension)". It is NEVER the general_liability coverage, even though its title says General Liability.
 - WORKERS COMPENSATION: workers compensation is written by admitted (licensed) carriers - set carrier_admitted true unless the quote explicitly says surplus lines or non-admitted. limits = "Workers Compensation" Statutory plus the three Employers Liability limits ("Liability Limit: 1000/1000/1000" = $1,000,000 each accident / disease policy limit / disease each employee). rating_basis.rate is the manual rate per $100 of payroll: the number that reproduces the row premium (payroll / 100 x rate). Markel / mPortal quotes print Payroll, Net Rate, PR Net Rate, Rate, Premium - the net rates (marked *) are for comparison only. premium and total_premium = the Final Premium. State fraud warnings and policyholder notices are not forms; list forms only from a forms schedule.
 - PROGRAM / MEMBER UMBRELLA QUOTES: Great Point Insurance and similar member programs print the program sponsor that holds the master policy as "Named Insured" (e.g. "Named Insured: Paramount Real Estate Group, Inc." ... "Insured: <client>", "offered through the Paramount Real Estate Group, Inc.", "Member Coverage Period"). The sponsor is NOT an insured of this client: never put it in named_insureds, additional_named_insureds or client_info; the umbrella's named_insured is the client entity shown as "Insured".
@@ -3323,6 +3351,15 @@ class ProposalExtractor:
                                 logger.warning(f"Umbrella re-extraction did not return umbrella key. Keys: {list(_xs_data.keys())}")
                     except Exception as e:
                         logger.error(f"Umbrella re-extraction failed: {e}")
+            # An active assailant / deadly weapons protection quote the model filed under
+            # Terrorism is moved to its own line before the recovery below looks for it, so
+            # that recovery does not re-extract a quote that was read (active_assailant.py).
+            try:
+                from active_assailant import run_active_assailant_pass
+                run_active_assailant_pass(data, [{"filename": it.get("filename", ""), "text": it.get("text", "")}
+                                                 for it in all_items])
+            except Exception as _aa_err:
+                logger.warning(f"Active assailant pass failed (non-fatal): {_aa_err}")
             # ===== PER-FILE COVERAGE RECOVERY (Sep 16 2026) =====
             # Deterministically classify every uploaded quote file by line of coverage
             # and, for any line that has a quote file but came back with no coverage,
@@ -3925,6 +3962,9 @@ TEXT:
             #    subjectivities left off, PartnerRe paperwork deadlines 30 -> 5 days; on every
             #    carrier the surplus lines licensee warranty and "quotes are valid for 30 days"
             #    are left off (Nov 24 2026)
+            #  - active_assailant (Dec 22 2026): an active assailant / deadly weapons protection
+            #    quote is its own line, never Terrorism / TRIA; a Beazley quote's limit, deductible,
+            #    sublimits, forms and subjectivities are set from the quote
             #  - starstone_umbrella (Dec 22 2026): a StarStone umbrella gets the quote's Minimum
             #    Requirements for Underlying Limits table and the application answers it is
             #    written on; the subjectivity rules then leave off the application's Loss
@@ -3955,6 +3995,7 @@ TEXT:
                               ("workers_comp_quote", "run_workers_comp_pass"),
                               ("program_sponsor", "run_program_sponsor_pass"),
                               ("excess_liquor", "run_excess_liquor"),
+                              ("active_assailant", "run_active_assailant_pass"),
                               ("starstone_umbrella", "run_starstone_umbrella_pass"),
                               ("subjectivity_rules", "run_subjectivity_rules")):
                 try:

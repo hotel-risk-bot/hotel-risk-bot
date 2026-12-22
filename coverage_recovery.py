@@ -91,6 +91,13 @@ _LINE_SIGNALS = {
         ("liquor liability coverage", "liquor liability quote", "dram shop"),
         (),
     ),
+    # Dec 22 2026 (Cherry Hospitality): a Beazley Deadly Weapons Protection quote is its own line.
+    # A terrorism and sabotage policy with an active assailant extension is not one.
+    "active_assailant": (
+        ("deadly weapons protection", "deadly weapon event", "active assailant insurance",
+         "active assailant policy", "active shooter insurance", "active shooter policy"),
+        ("terror shield", "terrorism and sabotage", "sabotage and terrorism"),
+    ),
 }
 
 # Which extracted coverage keys satisfy a line.
@@ -106,6 +113,7 @@ _LINE_KEY_PREFIXES = {
     "commercial_auto": ("commercial_auto", "auto"),
     "equipment_breakdown": ("equipment_breakdown", "boiler"),
     "liquor_liability": ("liquor",),
+    "active_assailant": ("active_assailant",),
 }
 
 # GPT sometimes names keys differently; map them onto the canonical ones on merge.
@@ -119,6 +127,8 @@ _KEY_ALIASES = {
     "auto": "commercial_auto", "business_auto": "commercial_auto",
     "boiler_machinery": "equipment_breakdown",
     "liquor": "liquor_liability",
+    "deadly_weapons_protection": "active_assailant", "deadly_weapon_protection": "active_assailant",
+    "active_shooter": "active_assailant", "active_assailant_coverage": "active_assailant",
 }
 
 _MIN_SCORE = 3
