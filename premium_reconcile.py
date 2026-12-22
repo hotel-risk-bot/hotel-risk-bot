@@ -718,6 +718,24 @@ def _package_plan(covs, ff, h, parts, attributed, parts_include_host):
     return take, stay
 
 
+def _planned_parts(covs, ff, attributed):
+    """Coverages that are parts of a liability package printed on this file and that its GL
+    host will be able to give up (the same placing _package_plan does later)."""
+    out = set()
+    for h in attributed:
+        if _base_key(h) != "general_liability":
+            continue
+        for a in ff.amounts:
+            if a["kind"] != "P" or ff.own_total(a["value"]) is None:
+                continue
+            for b in ff.blocks(a["value"]):
+                if all(e["kind"] == "P" for e in b):
+                    plan = _package_plan(covs, ff, h, b, attributed, True)
+                    if plan:
+                        out.update(k for k, _p in plan[0])
+    return out
+
+
 # --------------------------------------------------------------------------- reconciliation
 
 def run_premium_reconciliation(data, items):
@@ -735,6 +753,7 @@ def run_premium_reconciliation(data, items):
         attributed = _attributed(covs, ff)
         if not attributed:
             continue
+        parts_of_package = _planned_parts(covs, ff, attributed)
         for h in attributed:
             host = covs[h]
             g = _num(host.get("premium"))
@@ -769,7 +788,11 @@ def run_premium_reconciliation(data, items):
                 d = min(d_incl, d_excl)
                 if d > _TOL[s["mode"]]:
                     continue
-                score = (_RANK[s["mode"]], round(d, 3), -s["T"])
+                # A part of a liability package (the liquor line) waits for its GL host: the
+                # liquor part prints its own premium + fee + tax = total, an exact match, and
+                # settled first as a host it could no longer be taken out of GL, which then
+                # kept the liquor premium too and the package came out $2,524.97 over.
+                score = (1 if h in parts_of_package else 0, _RANK[s["mode"]], round(d, 3), -s["T"])
                 candidates.append((score, ff, h, s, carved, d_incl <= d_excl))
 
     candidates.sort(key=lambda x: x[0])
@@ -947,9 +970,16 @@ def run_premium_reconciliation(data, items):
 
 
 def run_premium_pass(data, items):
-    """EPLI split for Berkley / Southlake GL quotes, then printed-figure reconciliation."""
+    """EPLI split for Berkley / Southlake GL quotes, liquor split for Southlake packages, then
+    printed-figure reconciliation."""
     try:
         split_embedded_epli(data, items)
     except Exception as e:  # never block an extraction
         logger.warning(f"EPLI split failed (non-fatal): {e}")
+    try:
+        # Southlake package: the liquor liability part as its own line (see liquor_split.py)
+        from liquor_split import split_embedded_liquor
+        split_embedded_liquor(data, items)
+    except Exception as e:
+        logger.warning(f"Liquor split failed (non-fatal): {e}")
     return run_premium_reconciliation(data, items)

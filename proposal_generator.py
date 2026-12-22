@@ -2115,6 +2115,117 @@ def generate_named_insureds(doc, data):
         create_styled_table(doc, headers, rows, col_widths=[1.5, 3.5, 2.5])
 
 
+# ── Information Summary: total sales and liquor exposure ───────────────────────────────────────
+# Downtown Ocala LLC, Dec 21 2026 (Southlake package). The summary printed Total Sales / Exposure
+# $8,150,000 and Liquor Liability Exposure $2,500,000. The quote rates:
+#     45193 Hotels and Motels           5,200,000   8.987    $46,731
+#     16916 Restaurants                 1,250,000  10.988    $13,735   (premises / operations)
+#     16916 Restaurants                 1,250,000   0.621       $776   (products / completed ops)
+#     58177 Hotels/Motels (liquor)        450,000              $6,096   (liquor liability schedule)
+# The restaurant sales were added twice (the same $1,250,000 is rated on two lines), the $450,000
+# of liquor receipts was added to sales although it is part of the restaurant's sales, and the
+# liquor figure was the restaurant sales (any class with "restaurant" in its name, twice) and
+# not the liquor class, whose description is just "Hotels/Motels". Right: $6,450,000 and $450,000.
+_SALES_GL_KEYS = ("general_liability", "general_liability_alt_1", "general_liability_alt_2")
+_LIQUOR_CLASS_WORDS = ("liquor", "restaurant", "tavern", "bar", "lounge")
+
+
+def _class_exposure(entry):
+    exposure = entry.get("exposure", "")
+    if isinstance(exposure, bool):
+        return 0
+    if isinstance(exposure, (int, float)):
+        return exposure
+    if isinstance(exposure, str):
+        cleaned = re.sub(r"[^\d.]", "", exposure.replace(",", ""))
+        if cleaned:
+            try:
+                return float(cleaned)
+            except ValueError:
+                return 0
+    return 0
+
+
+def _is_liquor_class(entry):
+    """A liquor liability rating class: ISO liquor class codes 58161-58168 and the carriers'
+    5817x codes (Southlake 58177, 58173), or a classification that says liquor."""
+    code = re.sub(r"\D", "", str(entry.get("class_code", "") or ""))
+    return code[:4] in ("5816", "5817") or "liquor" in str(entry.get("classification", "") or "").lower()
+
+
+def _sales_and_liquor_exposure(coverages):
+    """(total sales, liquor exposure) for the Information Summary.
+
+    Total sales, per GL policy: the carrier's own total_sales when the quote states one, else
+    the class exposures added up. A class rated twice on the same sales (same code, same
+    place, same exposure: the premises/operations line and the products line) counts once,
+    and a liquor liability class is left out (liquor receipts are part of the sales).
+
+    Liquor exposure: the exposure of the liquor liability classes, on the GL schedule or on a
+    Liquor Liability line of its own. Only when the quotes carry no such class does the older
+    reading apply: the sales of the restaurant, bar, tavern and lounge classes."""
+    coverages = coverages if isinstance(coverages, dict) else {}
+    total_sales = 0
+    liquor_true, liquor_legacy = 0, 0
+    seen_liquor = set()
+
+    def _place(e):
+        return re.sub(r"[^a-z0-9]", "", str(e.get("location") or e.get("address") or "").lower())
+
+    def _add_liquor(e):
+        nonlocal liquor_true
+        val = _class_exposure(e)
+        key = (re.sub(r"\D", "", str(e.get("class_code", "") or "")), _place(e), round(val, 2))
+        if val > 0 and key not in seen_liquor:
+            seen_liquor.add(key)
+            liquor_true += val
+
+    for _k in _SALES_GL_KEYS:
+        _c = coverages.get(_k)
+        if not (isinstance(_c, dict) and _c.get("carrier")):
+            continue
+        gl_classes = _c.get("schedule_of_classes", []) or []
+        _has_class_codes = any(isinstance(e, dict) and e.get("class_code") for e in gl_classes)
+        _this_policy_total = 0
+        _seen = {}
+        for entry in gl_classes:
+            if not isinstance(entry, dict):
+                continue
+            if _has_class_codes and not entry.get("class_code"):
+                continue  # Skip location-based entries when class codes exist
+            exp_val = _class_exposure(entry)
+            class_code = str(entry.get("class_code", "") or "")
+            if _is_liquor_class(entry):
+                _add_liquor(entry)
+                continue
+            if class_code and exp_val > 0:
+                key = (class_code, _place(entry), round(exp_val, 2))
+                rate = str(entry.get("rate", "") or "").strip()
+                if key in _seen and (key[1] or _seen[key] != rate):
+                    continue      # the same sales rated on a second line
+                _seen.setdefault(key, rate)
+            _this_policy_total += exp_val
+            classification = (entry.get("classification", "") or "").lower()
+            if class_code == "16910" or any(lk in classification for lk in _LIQUOR_CLASS_WORDS):
+                liquor_legacy += exp_val
+        # Per policy: prefer carrier-reported total_sales (authoritative)
+        # over the summed per-class exposures.
+        _auth = _c.get("total_sales", "")
+        _auth_val = _parse_currency(str(_auth)) if _auth else 0
+        if _auth_val and _auth_val > 0:
+            total_sales += _auth_val
+        else:
+            total_sales += _this_policy_total
+
+    for _k, _c in coverages.items():
+        if isinstance(_c, dict) and re.fullmatch(r"liquor_liability(?:_alt_\d+)?", str(_k)):
+            for entry in _c.get("schedule_of_classes", []) or []:
+                if isinstance(entry, dict):
+                    _add_liquor(entry)
+
+    return total_sales, (liquor_true if liquor_true > 0 else liquor_legacy)
+
+
 def generate_information_summary(doc, data):
     """Section 7: Information Summary"""
     add_page_break(doc)
@@ -2149,61 +2260,18 @@ def generate_information_summary(doc, data):
     if ci.get("dba"):
         rows.insert(1, ["DBA", _proper_case(ci["dba"])])
     
-    # PATCH I: Aggregate Total Sales and Liquor Exposure across ALL GL variants
-    # (primary + alt_1 + alt_2) so split-panel placements (e.g., Southlake +
-    # Cincinnati) roll up to one accurate Information Summary figure.
+    # Total Sales and Liquor Exposure across ALL GL variants (primary + alt_1 + alt_2), so
+    # split-panel placements (e.g. Southlake + Cincinnati) roll up to one figure.
+    # See _sales_and_liquor_exposure for what counts.
     coverages = data.get("coverages", {})
     gl_cov = coverages.get("general_liability", {})
     designated_premises = gl_cov.get("designated_premises", []) if isinstance(gl_cov, dict) else []
-    _gl_keys_for_sales = ("general_liability", "general_liability_alt_1", "general_liability_alt_2")
-    _gl_covs_for_sales = []
-    for _k in _gl_keys_for_sales:
-        _c = coverages.get(_k)
-        if isinstance(_c, dict) and _c.get("carrier"):
-            _gl_covs_for_sales.append(_c)
-    if _gl_covs_for_sales:
-        import re as _re
-        _liquor_classes = {"liquor", "restaurant", "tavern", "bar", "lounge"}
-        total_sales = 0
-        liquor_exposure = 0
-        for _c in _gl_covs_for_sales:
-            gl_classes = _c.get("schedule_of_classes", []) or []
-            _has_class_codes = any(isinstance(e, dict) and e.get("class_code") for e in gl_classes)
-            _this_policy_total = 0
-            for entry in gl_classes:
-                if not isinstance(entry, dict):
-                    continue
-                if _has_class_codes and not entry.get("class_code"):
-                    continue  # Skip location-based entries when class codes exist
-                exposure = entry.get("exposure", "")
-                exp_val = 0
-                if isinstance(exposure, (int, float)):
-                    exp_val = exposure
-                elif isinstance(exposure, str):
-                    cleaned = _re.sub(r'[^\d.]', '', exposure.replace(',', ''))
-                    if cleaned:
-                        try:
-                            exp_val = float(cleaned)
-                        except ValueError:
-                            pass
-                _this_policy_total += exp_val
-                classification = (entry.get("classification", "") or "").lower()
-                class_code = str(entry.get("class_code", "") or "")
-                if class_code in ("16910", "58173") or any(lk in classification for lk in _liquor_classes):
-                    liquor_exposure += exp_val
-            # Per policy: prefer carrier-reported total_sales (authoritative)
-            # over the summed per-class exposures.
-            _auth = _c.get("total_sales", "")
-            _auth_val = _parse_currency(str(_auth)) if _auth else 0
-            if _auth_val and _auth_val > 0:
-                total_sales += _auth_val
-            else:
-                total_sales += _this_policy_total
-        if total_sales > 0:
-            rows.append(["Total Sales / Exposure", fmt_currency(total_sales)])
-        if liquor_exposure > 0:
-            rows.append(["Liquor Liability Exposure", fmt_currency(liquor_exposure)])
-    
+    total_sales, liquor_exposure = _sales_and_liquor_exposure(coverages)
+    if total_sales > 0:
+        rows.append(["Total Sales / Exposure", fmt_currency(total_sales)])
+    if liquor_exposure > 0:
+        rows.append(["Liquor Liability Exposure", fmt_currency(liquor_exposure)])
+
     # Add number of locations with property/liability breakdown
     # Count UNIQUE addresses using composite key (addr|city|state) — 1 address with 4 buildings = 1 location
     sov_data = data.get("sov_data")
