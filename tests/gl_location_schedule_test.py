@@ -15,6 +15,10 @@ rating classes covers every property location.
   * proposal_generator - Liability ticks and the Liability Locations count follow that list;
     two hotels four numbers apart on one street stay two hotels
   * without a readable schedule nothing changes
+  * the page as the live server holds it (Dec 22 2026): a short schedule page is also read by OCR
+    and that read is appended, so the page prints twice, the second time with one space after
+    the location number. The first version stopped at the repeated heading and the fix never
+    took effect on the live generator.
 """
 import copy
 import os
@@ -123,6 +127,56 @@ check(ga.parse_location_schedule("--- Page 2 ---\nPREMIUM BREAKDOWN\nSchedule of
       "only a page headed Schedule of Locations counts")
 check(ga.parse_location_schedule("Schedule of Locations\n1   1 Main St, Ocala, FL, 34470\n")[0]["address"] == "1 Main St",
       "text without page markers still reads")
+
+# ── the page as the live server holds it: its own text, then the OCR read of the same page ──
+# Railway log, Dec 22 2026 07:49: "OCR (thin) page 17: merged to 222 chars" and then
+# "GL location schedule: unreadable line on the schedule page, not used: 'Schedule of Locations'".
+LAYER_17 = "Schedule of Locations\n1   120 E SILVER SPRINGS BLVD, Ocala, FL, 34470\n\n\n\n\n" + " " * 50 + "FUT 1005 04/24\n"
+OCR_17 = "Schedule of Locations\n1 120 E SILVER SPRINGS BLVD, Ocala, FL, 34470\nFUT 1005 04/24"
+LIVE_17 = LAYER_17 + "\n" + OCR_17            # extract_text_from_pdf_smart: _ent["text"] + "\n" + ocr_text
+check(len(LIVE_17) == 222, f"the doubled page is the 222 characters the server logged: {len(LIVE_17)}")
+check(GL_TEXT.count(LAYER_17.rstrip("\n")) == 1, "the fixture's page 17 is the page's own text")
+GL_TEXT_LIVE = GL_TEXT.replace(LAYER_17.rstrip("\n"), LIVE_17)
+check(GL_TEXT_LIVE.count("Schedule of Locations\n1") == 2, "page 17 printed twice")
+check(ga.parse_location_schedule(GL_TEXT_LIVE) == rows, f"the doubled page reads as one location: {ga.parse_location_schedule(GL_TEXT_LIVE)}")
+
+
+def page(body):
+    return "--- Page 17 ---\n" + body
+
+
+ONE = "Schedule of Locations\n1   120 E SILVER SPRINGS BLVD, Ocala, FL, 34470\n"
+check(ga.parse_location_schedule(page(ONE + "Schedule of Locations\n1\t120 E SILVER SPRINGS BLVD, Ocala, FL, 34470\n")) == rows,
+      "OCR read with a tab after the number")
+check(ga.parse_location_schedule(page(ONE + "# Schedule of Locations\n1 120 E. Silver Springs Blvd., Ocala, FL 34470\n")) == rows,
+      "OCR read with a marked heading and its own punctuation: the page's own text wins")
+check(ga.parse_location_schedule(page(ONE + "**Schedule of Locations**\n1 120 E SILVER SPRNGS BLVD, Ocala, FL, 34470\n")) == rows,
+      "a letter OCR misread in a row already read does not cost the page")
+check(ga.parse_location_schedule(page(ONE + "Schedule of Locations\nLocation Number   Address\n1\n"
+                                           "120 E SILVER SPRINGS BLVD, Ocala, FL, 34470\nFUT 1005 04/24\n")) == rows,
+      "OCR read with a column heading and the number on its own line")
+check(ga.parse_location_schedule(page(ONE + "Schedule of Locations\n| 1 | 120 E SILVER SPRINGS BLVD, Ocala, FL, 34470 |\n")) == rows,
+      "OCR read laid out as a table")
+more = ga.parse_location_schedule(page(ONE + "Schedule of Locations\n1 120 E SILVER SPRINGS BLVD, Ocala, FL, 34470\n"
+                                             "2 3580 SW 38TH AVE, Ocala, FL, 34474\n"))
+check([r["address"] for r in more] == ["120 E Silver Springs Blvd", "3580 Sw 38Th Ave"],
+      f"a row only the OCR read has (a table printed as a picture) is added: {more}")
+check(ga.parse_location_schedule(page(ONE + "Schedule of Locations\n1 120 E SILVER SPRINGS BLVD, Ocala, FL, 34470\n"
+                                            "3580 SW 38TH AVE, Ocala, FL, 34474\n")) == [],
+      "an address in the OCR read that belongs to no row: the page is not trusted")
+check(ga.parse_location_schedule(page(ONE + "Schedule of Locations\n1 120 E SILVER SPRINGS BLVD, Ocala, FL, 34470\n"
+                                            "3 9 Oak Ave, Ocala, FL, 34471\n")) == [],
+      "OCR rows whose numbers skip: not trusted")
+check(ga.parse_location_schedule(page(ONE + "See additional locations on file with the company\n")) == [],
+      "before any second reading an unknown line still rejects the page")
+# a page with no text of its own, read only by OCR
+check(ga.parse_location_schedule(page(OCR_17)) == rows, "a page read only by OCR (one space after the number)")
+check(ga.parse_location_schedule(page("Schedule of Locations\n1 5th Avenue, New York, NY, 10001\n")) == [],
+      "one space and no house number after it: '1' may be the house number, not location 1")
+check(ga.parse_location_schedule(page("Schedule of Locations\n120 5th Avenue, New York, NY, 10001\n")) == [],
+      "an address with no location number is not a row")
+check(ga.parse_location_schedule(page("Schedule of Locations\n1 12B Main St, Ocala, FL 34470\n"))[0]["address"] == "12B Main St",
+      "house number with a letter")
 
 
 def gl_cov(**over):
@@ -270,6 +324,17 @@ ni = table(new, "#", "Named Insured")
 check(ni is not None and [r[1] for r in ni[1:]] == ["Downtown Ocala LLC DBA Hilton Garden Inn",
                                                     "Anchor of Ocala LLC DBA Holiday Inn Express"],
       f"the owner of the property-only hotel stays a named insured: {ni}")
+
+# the same through the doubled page the live server holds
+live_cov = gl_cov()
+d_live = {"coverages": {"general_liability": live_cov}}
+ga.run_gl_premises_audit(d_live, [dict(it, text=GL_TEXT_LIVE) if it.get("text") == GL_TEXT else it for it in ITEMS])
+check(any(it.get("text") == GL_TEXT for it in ITEMS), "the GL file is among the uploaded items")
+check(live_cov.get("premises_schedule") == rows, f"live text: list stored on the coverage: {live_cov.get('premises_schedule')}")
+sl_live = table(build(ocala(live_cov)), "#", "Property Name")
+check([r[-1] for r in sl_live[1:3]] == [TICK, DASH], f"live text: Holiday Inn Express has no Liability tick: {sl_live[1:3]}")
+live_note = ga.locations_review_note(ocala(live_cov))
+check(live_note and "Holiday Inn Express" in live_note, f"live text: review note names the hotel: {live_note}")
 
 # both hotels on the schedule: both ticked, count 2
 both = gl_cov()

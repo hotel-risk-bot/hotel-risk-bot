@@ -212,6 +212,53 @@ rows61 = [r for t in ded61 for r in t[1:]]
 check(rows61 == [["General Liability Per Occurrence", "$5,000"], ["Employee Benefits Liability", "$5K"],
                  ["Basic Personal Injury Protection", "$0"]], rows61)
 
+# ── a returned list keeps its deductibles and loses the rows that only say Not Covered ─────────
+# gpt-6.2-sol on the live generator, Dec 22 2026 (Southlake GL, Downtown Ocala): nine rows, two of them
+# coverage parts the quote does not include.
+LIVE_ROWS = [
+    {"amount": "$2,500 Per Occurrence", "description": "General Liability - BIPD"},
+    {"amount": "$2,500 Common Cause", "description": "Liquor Liability"},
+    {"amount": "$5,000 Per Claim/ Incident/ Loss", "description": "Breach Response"},
+    {"amount": "$5,000 Each Claim or incident", "description": "Employment Practices Liability"},
+    {"amount": "Not Covered", "description": "Contractor\u2019s Pollution Legal Liability Insurance Deductible for Each \u201cPollution Condition\u201d"},
+    {"amount": "Not Covered", "description": "Professional Legal Liability Insurance Deductible for Each \u201cProfessional Loss\u201d"},
+    {"amount": "$0 for Each \u201cPollution Condition\u201d", "description": "Premises Pollution Legal Liability Insurance"},
+    {"amount": "3 days", "description": "\u201cBusiness Interruption\u201d and \u201cExtra Expense\u201d \u201cDeductible Period\u201d"},
+    {"amount": "$5,000 Per Claim/ Incident/ Loss", "description": "Workplace Violence"},
+]
+live = {"coverages": {"general_liability": {"carrier": "Southlake Specialty Insurance Company", "gl_deductible": "$2,500 Per Occurrence",
+                                            "deductibles": copy.deepcopy(LIVE_ROWS)},
+                      "property": {"carrier": "Starr", "deductibles": [{"description": "Flood", "amount": "Not Covered"}]}}}
+df.fill_missing_deductibles(live)
+kept = live["coverages"]["general_liability"]["deductibles"]
+check(len(kept) == 7 and not any(r["amount"] == "Not Covered" for r in kept), f"two Not Covered rows left off: {kept}")
+check([r["description"] for r in kept] == [r["description"] for r in LIVE_ROWS if r["amount"] != "Not Covered"], "the others in the printed order")
+check(any(r["amount"].startswith("$0 for Each") for r in kept) and any(r["amount"] == "3 days" for r in kept),
+      "a $0 deductible and a waiting period the model returned stay")
+check("deductibles_source" not in live["coverages"]["general_liability"], "a returned list is not marked as rebuilt")
+check(live["coverages"]["property"]["deductibles"] == [{"description": "Flood", "amount": "Not Covered"}],
+      "property lines are not touched here (they have their own rule)")
+again = copy.deepcopy(live)
+df.fill_missing_deductibles(again)
+check(again == live, "running it twice changes nothing")
+for word in ("Excluded", "not covered.", "N/A", "Not Applicable"):
+    c = {"coverages": {"commercial_auto": {"deductibles": [{"description": "Vehicle 1 - Collision", "amount": "$1,000"},
+                                                             {"description": "Vehicle 2 - Collision", "amount": word}]}}}
+    df.fill_missing_deductibles(c)
+    check(c["coverages"]["commercial_auto"]["deductibles"] == [{"description": "Vehicle 1 - Collision", "amount": "$1,000"}], word)
+c = {"coverages": {"general_liability": {"deductibles": [{"description": "Pollution", "amount": "Not Covered unless endorsed - $5,000"}]}}}
+df.fill_missing_deductibles(c)
+check(len(c["coverages"]["general_liability"]["deductibles"]) == 1, "an amount that says more than Not Covered stays")
+only = {"coverages": {"general_liability": {"gl_deductible": "$2,500 Per Occurrence",
+                                            "deductibles": [{"description": "Professional", "amount": "Not Covered"}],
+                                            "additional_coverages": [{"description": "Workplace Violence", "limit": "$300,000",
+                                                                      "deductible": "$5,000"}]}}}
+df.fill_missing_deductibles(only)
+check([r["description"] for r in only["coverages"]["general_liability"]["deductibles"]] == ["General Liability", "Workplace Violence"],
+      f"a list left empty is rebuilt from the extraction: {only['coverages']['general_liability']['deductibles']}")
+prompt = open(os.path.join(ROOT, "proposal_extractor.py"), encoding="utf-8").read()
+check('Leave out a line whose deductible is printed as "Not Covered" or "Excluded"' in prompt, "the prompt says so too")
+
 # ── wiring ─────────────────────────────────────────────────────────────────────────────────
 src = open(os.path.join(ROOT, "proposal_extractor.py"), encoding="utf-8").read()
 gen = open(os.path.join(ROOT, "proposal_generator.py"), encoding="utf-8").read()
