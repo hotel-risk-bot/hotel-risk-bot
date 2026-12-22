@@ -3925,6 +3925,10 @@ TEXT:
             #    subjectivities left off, PartnerRe paperwork deadlines 30 -> 5 days; on every
             #    carrier the surplus lines licensee warranty and "quotes are valid for 30 days"
             #    are left off (Nov 24 2026)
+            #  - starstone_umbrella (Dec 22 2026): a StarStone umbrella gets the quote's Minimum
+            #    Requirements for Underlying Limits table and the application answers it is
+            #    written on; the subjectivity rules then leave off the application's Loss
+            #    History entry fields
             # OCR review notes (pages whose figures two reads could not confirm, Nov 4 2026)
             try:
                 _ocr_ws = []
@@ -3951,6 +3955,7 @@ TEXT:
                               ("workers_comp_quote", "run_workers_comp_pass"),
                               ("program_sponsor", "run_program_sponsor_pass"),
                               ("excess_liquor", "run_excess_liquor"),
+                              ("starstone_umbrella", "run_starstone_umbrella_pass"),
                               ("subjectivity_rules", "run_subjectivity_rules")):
                 try:
                     _pass = getattr(__import__(_mod), _fn)

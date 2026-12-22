@@ -36,6 +36,15 @@ subjectivities that are not the client's binding requirements never go into Bind
   and the rest of the item stays. Binding Subjectivities only: a program template's Terms &
   Conditions keep their own "Quotation is valid for 30 days" line.
 
+Stefan (Dec 22 2026): umbrella / excess off Great Point's UmbrellaPro (StarStone) - the
+Application For Insurance entry fields listed under "(Loss History - General Liability)" never print:
+    "Loss Run Valuation Date (Loss History - General Liability)", "Premium (...)", "# of Claims (...)",
+    "Total Paid (...)", "Total Reserved (...)"
+  The loss runs line itself ("Upload Currently Valued General Liability Loss Runs ...") stays. The
+  footnote of the Minimum Requirements for Underlying Limits table ("* A Self Insured (Retained
+  Limit) Endorsement ...") prints under that table in the umbrella section, not here. The answers
+  StarStone's application is written on are added by starstone_umbrella.py.
+
 The rules match on key phrases, not exact text, so numbering ("4.", "1)"), checkboxes and the
 model's small rewordings do not matter. They run after extraction (the review screen shows the
 cleaned list) and again in the generator, so an item never prints however it got into the data
@@ -46,6 +55,14 @@ import logging
 import re
 
 logger = logging.getLogger(__name__)
+
+try:
+    from starstone_umbrella import (is_loss_history_entry_field, is_retained_limit_footnote,
+                                    is_starstone_umbrella, prints_minimum_requirements)
+except Exception as _ss_err:  # the other rules still run without the StarStone module
+    logger.warning(f"StarStone umbrella rules unavailable: {_ss_err}")
+    is_loss_history_entry_field = is_retained_limit_footnote = lambda t: False
+    is_starstone_umbrella = prints_minimum_requirements = lambda key, cov: False
 
 _PARTNERRE_CARRIER_RE = re.compile(r"partner\s*re\b|partnerre", re.I)
 _ALTA_RE = re.compile(r"\balta\s+risk\b", re.I)
@@ -73,6 +90,14 @@ _STARR_REMOVE = (
     ("broker holds the surplus lines license", lambda t: re.search(r"broker\s*/?\s*agent holds the surplus lines license", t)),
     ("broker accepts responsibility for surplus lines compliance",
      lambda t: re.search(r"broker\s*/?\s*agent accepts full responsibility", t)),
+)
+# Any umbrella / excess: the application's Loss History entry fields (UmbrellaPro quotes).
+_UMBRELLA_APPLICATION_REMOVE = (
+    ("Loss History entry field", is_loss_history_entry_field),
+)
+# A StarStone umbrella whose section prints the Minimum Requirements table: its footnote goes there.
+_STARSTONE_TABLE_REMOVE = (
+    ("retained limit footnote", is_retained_limit_footnote),
 )
 _THIRTY_RE = re.compile(r"\b(within\s+)30(\s+days?\b)", re.I)
 _THIRTY_WORDS_RE = re.compile(r"\bthirty\s*\(30\)\s*(days?)\b", re.I)
@@ -196,9 +221,12 @@ def clean_items(key, cov, items, rewrite=True, general=True):
         return items, [], []
     partnerre = is_partnerre(key, cov)
     starr = is_starr_property(key, cov)
-    if not (partnerre or starr or general):
+    umbrella = _is_umbrella_key(key)
+    if not (partnerre or starr or umbrella or general):
         return items, [], []
-    removes = (_PARTNERRE_REMOVE if partnerre else ()) + (_STARR_REMOVE if starr else ())
+    removes = ((_PARTNERRE_REMOVE if partnerre else ()) + (_STARR_REMOVE if starr else ())
+               + (_UMBRELLA_APPLICATION_REMOVE if umbrella else ())
+               + (_STARSTONE_TABLE_REMOVE if prints_minimum_requirements(key, cov) else ()))
     kept, removed, changed = [], [], []
     for it in items:
         raw = _text(it)
@@ -253,17 +281,27 @@ def run_subjectivity_rules(data, items=None):
         if not (removed or changed):
             continue
         logger.info(f"Subjectivity rules [{key}]: removed {removed}; changed {changed}")
-        own = []
+        own, fields, footnote = [], 0, 0
         for r in removed:
             name = general_rule(r)
             if name:
                 general[name] = general.get(name, 0) + 1
+            elif is_loss_history_entry_field(_norm(r)):
+                fields += 1
+            elif is_retained_limit_footnote(_norm(r)):
+                footnote += 1
             else:
                 own.append(r)
-        if not (own or changed):
+        if not (own or changed or fields or footnote):
             continue
-        who = "PartnerRe umbrella" if partnerre else ("Starr property" if starr else key)
+        who = ("PartnerRe umbrella" if partnerre else "Starr property" if starr
+               else "StarStone umbrella" if is_starstone_umbrella(key, cov) else key)
         parts = []
+        if fields:
+            parts.append(f"left off {fields} Loss History entry line{'s' if fields != 1 else ''} "
+                         f"(application fields, not requirements)")
+        if footnote:
+            parts.append("moved the retained limit footnote under the Minimum Requirements table")
         if own:
             parts.append(f"left off {len(own)} broker item{'s' if len(own) != 1 else ''}")
         if changed:
