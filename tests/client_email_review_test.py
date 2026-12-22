@@ -319,6 +319,6 @@ check(not any(ch in clean for ch in "\t\u00a0\u2022\u2013\u2014*#\r"), "no tabs,
 page = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "templates", "proposal_web.html"),
             encoding="utf-8").read()
 check("(from your highlights)" in page and "c.stated_exclusions" in page, "the check box marks an exclusion taken from the highlights")
-check("navigator.clipboard.writeText(body)" in page, "Copy Email still copies the body as plain text")
+check("'text/plain': new Blob([body]" in page, "Copy Email still carries the body as plain text (see email_copy_bullets_test)")
 
 print(f"client_email_review_test: {PASS} checks passed")

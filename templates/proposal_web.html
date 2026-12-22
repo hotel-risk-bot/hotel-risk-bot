@@ -923,7 +923,7 @@
         <!-- Client Email -->
         <div class="card" style="text-align:left;">
             <h2>&#9993; Client Email</h2>
-            <p style="font-size:0.8rem;color:var(--gray-500);margin:0 0 0.75rem;">Coverage summary and premium change, written for the insured. Copy and paste into Outlook.</p>
+            <p style="font-size:0.8rem;color:var(--gray-500);margin:0 0 0.75rem;">Coverage summary and premium change, written for the insured. Copy Email pastes into Outlook with real bullets, in Aptos 12 pt.</p>
             <div id="email-questions">
                 <div class="form-row">
                     <div class="form-group">
@@ -2412,14 +2412,69 @@ function refineEmail() {
     draftEmail(v);
 }
 
+// -- Copy Email as formatted text (Stefan, Dec 22 2026: "copy should carry real bullets if possible") --
+// The body box stays plain text. The clipboard gets two versions of it: plain text with hyphen
+// bullets, as before, and formatted text for Outlook with a real bulleted list, in his Outlook
+// default font (Aptos 12 pt) so a paste matches what he types. Selecting text in the box and
+// pressing Cmd+C / Ctrl+C carries the same two versions as the button.
+// The markup is the one Outlook itself writes: one <div> per line (a <div> has no spacing of
+// its own, so the layout holds even where an editor drops the margin), a <div><br></div> for a
+// blank line, a <ul> for the bullets. The font list is Outlook's own for Aptos.
+const EMAIL_COPY_FONT = 'Aptos, Aptos_EmbeddedFont, Aptos_MSFontService, Calibri, Helvetica, sans-serif';
+const EMAIL_COPY_SIZE = '12pt';
+
+function emailHtml(text) {
+    const esc = t => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const font = `font-family:${EMAIL_COPY_FONT};font-size:${EMAIL_COPY_SIZE};`;
+    const para = `<div style="margin:0;${font}">`;
+    const out = [];
+    let inList = false;
+    for (const raw of String(text || '').replace(/\r\n?/g, '\n').split('\n')) {
+        const line = raw.trim();
+        if (/^[-\u2022*]\s+\S/.test(line)) {
+            if (!inList) { out.push(`<ul type="disc" style="margin-top:0;margin-bottom:0;${font}">`); inList = true; }
+            out.push(`<li style="margin:0;${font}">${esc(line.replace(/^[-\u2022*]\s+/, ''))}</li>`);
+            continue;
+        }
+        if (inList) { out.push('</ul>'); inList = false; }
+        out.push(line ? `${para}${esc(line)}</div>` : `${para}<br></div>`);
+    }
+    if (inList) out.push('</ul>');
+    return out.join('');
+}
+
+function emailCopyEvent(e) {
+    const ta = e.target;
+    if (!e.clipboardData || !ta || ta.id !== 'email-body' || ta.selectionStart === ta.selectionEnd) return;
+    const picked = ta.value.substring(ta.selectionStart, ta.selectionEnd).replace(/\s+$/, '');
+    e.clipboardData.setData('text/plain', picked);
+    e.clipboardData.setData('text/html', emailHtml(picked));
+    e.preventDefault();
+}
+
+(function () {
+    const hook = () => { const box = document.getElementById('email-body'); if (box) box.addEventListener('copy', emailCopyEvent); };
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', hook); else hook();
+})();
+
 async function copyEmail() {
-    const body = document.getElementById('email-body').value;
+    const box = document.getElementById('email-body');
+    const body = box.value.replace(/^(?:[ \t]*\n)+/, '').replace(/\s+$/, '');
     try {
-        await navigator.clipboard.writeText(body);
-        showToast('Email body copied');
+        if (!(window.ClipboardItem && navigator.clipboard && navigator.clipboard.write)) throw new Error('no formatted clipboard');
+        await navigator.clipboard.write([new ClipboardItem({
+            'text/html': new Blob([emailHtml(body)], {type: 'text/html'}),
+            'text/plain': new Blob([body], {type: 'text/plain'}),
+        })]);
+        showToast('Email copied with bullets');
     } catch (e) {
-        document.getElementById('email-body').select();
-        showToast('Press Cmd+C to copy', 'error');
+        // older browser, or the clipboard refused: select the text and copy it through the copy
+        // event above, which carries the same two versions
+        box.focus();
+        box.select();
+        let ok = false;
+        try { ok = document.execCommand('copy'); } catch (e2) { ok = false; }
+        if (ok) showToast('Email copied with bullets'); else showToast('Press Cmd+C to copy', 'error');
     }
 }
 
