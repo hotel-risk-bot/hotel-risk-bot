@@ -19,8 +19,13 @@ carry, so the table never depends on a model volunteering a field.
   general liability   gl_deductible + every additional coverage that prints its own deductible
   commercial auto     each vehicle row's comprehensive and collision deductible
 
-Nothing is invented: a row is written only from a value the extraction returned. A list the
-model did return is left exactly as it is. No model call.
+Nothing is invented: a row is written only from a value the extraction returned. No model call.
+
+A list the model did return is kept, less one kind of row (Dec 22 2026): asked for every
+deductible, gpt-6.2-sol also copied the lines whose "deductible" is the words Not Covered
+(Southlake: Contractor's Pollution and Professional Legal Liability, two coverage parts the
+quote does not include). That is a coverage part that was not bought, not a deductible, and it
+is already shown as Not Covered among the coverage extensions, so those rows are dropped.
 """
 import logging
 import re
@@ -31,6 +36,7 @@ _ALT_RE = re.compile(r"^(general_liability|commercial_auto)(?:_alt_\d+)?$")
 _NONE_VALUES = {"", "none", "n/a", "na", "nil", "not applicable", "not shown", "not stated", "not provided",
                 "null", "-", "--", "—", "tbd", "included", "see policy"}
 _ZERO_RE = re.compile(r"^\$?\s*0(?:\.0+)?\s*$")
+_NOT_COVERED_RE = re.compile(r"^(?:not\s+covered|not\s+included|excluded|no\s+coverage|not\s+applicable|n/?a)\.?$", re.I)
 _VEHICLE_FIELDS = (("comprehensive_deductible", "Comprehensive"), ("collision_deductible", "Collision"))
 _AC_DEDUCTIBLE_FIELDS = ("deductible", "retention", "waiting_period", "deductible_period")
 
@@ -97,6 +103,20 @@ def _auto_rows(cov):
     return rows
 
 
+def _drop_not_covered(key, cov):
+    """Take out of a returned list the rows whose amount is only the words Not Covered."""
+    rows = cov.get("deductibles")
+    if not isinstance(rows, list):
+        return 0
+    kept = [r for r in rows
+            if not (isinstance(r, dict) and _NOT_COVERED_RE.match(_text(r.get("amount"))))]
+    dropped = len(rows) - len(kept)
+    if dropped:
+        cov["deductibles"] = kept
+        logger.info("Deductibles (%s): %s row(s) that only said Not Covered left off the table", key, dropped)
+    return dropped
+
+
 def fill_missing_deductibles(data):
     """Rebuild a missing `deductibles` list on GL and auto coverages. Returns [(key, rows added)]."""
     done = []
@@ -105,7 +125,10 @@ def fill_missing_deductibles(data):
         return done
     for key, cov in covs.items():
         m = _ALT_RE.match(str(key))
-        if not m or not isinstance(cov, dict) or _has_rows(cov):
+        if not m or not isinstance(cov, dict):
+            continue
+        _drop_not_covered(key, cov)
+        if _has_rows(cov):
             continue
         rows = _gl_rows(cov) if m.group(1) == "general_liability" else _auto_rows(cov)
         if rows:

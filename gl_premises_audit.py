@@ -23,6 +23,20 @@ location number the list does not have.
 
 No model call. Layout read: a page headed "Schedule of Locations" whose rows are a location
 number followed by "street, city, ST, ZIP" (Futuristic Underwriters / Southlake, form FUT 1005).
+
+The page as the server holds it (Dec 22 2026):
+A schedule page with one or two rows is under 500 characters, so `extract_text_from_pdf_smart`
+also reads it by OCR and appends that read to the page's own text. The page then prints twice,
+the second time as the OCR wrote it: the heading again, and the row with a single space after
+the location number ("1 120 E SILVER SPRINGS BLVD, Ocala, FL, 34470"). The first version of this
+module stopped at the repeated heading ("unreadable line ... 'Schedule of Locations'"), so on the
+live generator the list was never stored and the old rules still ticked both Ocala hotels. Local
+tests had passed because the workspace has no OCR and never saw the second copy.
+
+Now a repeated heading starts a second reading of the same page. In it a row may add a location
+number the first reading does not have; a row for a number already read is ignored (the page's
+own text wins over OCR); a line that reads like an address but belongs to no known row still
+rejects the page; anything else (a column heading, a form number) is passed over.
 """
 import logging
 import re
@@ -32,11 +46,16 @@ logger = logging.getLogger(__name__)
 GL_KEYS = ("general_liability", "general_liability_alt_1", "general_liability_alt_2")
 
 _PAGE_SPLIT_RE = re.compile(r"^--- Page (\d+) ---\s*$", re.M)
-_HEADING_RE = re.compile(r"^\s*schedule\s+of\s+locations\s*$", re.I)
+_HEADING_RE = re.compile(r"^[\s#*]*schedule\s+of\s+locations[\s*:]*$", re.I)
 # "1   120 E SILVER SPRINGS BLVD, Ocala, FL, 34470"  /  "2  4055 Street Rd, Bensalem, PA 19020"
+# An OCR read writes one space (or a tab) after the location number: "1 120 E SILVER SPRINGS BLVD, ..."
 _ROW_RE = re.compile(
-    r"^\s*(?P<num>\d{1,3})\s{2,}(?P<street>\d[^,]{3,80}?),\s*(?P<city>[A-Za-z][A-Za-z .'\-]{1,40}?),\s*"
+    r"^\s*(?P<num>\d{1,3})(?P<gap>\s+)(?P<street>\d[^,]{3,80}?),\s*(?P<city>[A-Za-z][A-Za-z .'\-]{1,40}?),\s*"
     r"(?P<state>[A-Z]{2})[,\s]\s*(?P<zip>\d{5})(?:-\d{4})?\s*$")
+# With only one space between them, "1 5th Avenue" could be a house number and a street, not
+# location 1: the street must then open with its own house number ("120 E ...", "12B Main St").
+_HOUSE_NUMBER_RE = re.compile(r"^\d+[A-Za-z]?(?:-\d+)?\s+\S")
+_ADDRESS_TAIL_RE = re.compile(r"\b[A-Z]{2}[,\s]\s*\d{5}\b")
 _FOOTER_RE = re.compile(r"^\s*(?:FUT|GLF|CG|IL)\s?[\dA-Z\- ]{2,12}\s+\d{2}[ /]\d{2}\s*$|^\s*page\s+\d+\s+of\s+\d+\s*$", re.I)
 _GL_FILE_RE = re.compile(r"commercial\s+general\s+liability|general\s+liability\s+declarations|"
                          r"coverage\s*[–-]\s*general\s+liability", re.I)
@@ -57,35 +76,63 @@ def _pages(text):
     return out
 
 
+def _row(ln):
+    """One schedule row as a dict, or None."""
+    m = _ROW_RE.match(ln)
+    if not m:
+        return None
+    gap = m.group("gap")
+    if len(gap) < 2 and "\t" not in gap and not _HOUSE_NUMBER_RE.match(m.group("street").strip()):
+        return None
+    return {
+        "number": str(int(m.group("num"))),
+        "address": re.sub(r"\s+", " ", m.group("street")).strip().title(),
+        "city": re.sub(r"\s+", " ", m.group("city")).strip().title(),
+        "state": m.group("state").upper(),
+        "zip": m.group("zip"),
+    }
+
+
+def _squash(s):
+    return re.sub(r"[^a-z0-9]", "", str(s or "").lower())
+
+
 def parse_location_schedule(text):
     """Rows of the quote's "Schedule of Locations" page(s), or [] when there is no such page or
     it cannot be read cleanly (a row that is not 'number  street, city, ST, ZIP', numbers that
-    do not run 1..N)."""
+    do not run 1..N). A page the server also read by OCR prints twice; see the module note."""
     rows = []
     for _num, page in _pages(text):
         lines = [ln for ln in page.splitlines() if ln.strip()]
         if not lines or not _HEADING_RE.match(lines[0]):
             continue
+        page_rows, second_reading = [], False
         for ln in lines[1:]:
             if _FOOTER_RE.match(ln):
                 continue
-            m = _ROW_RE.match(ln)
-            if not m:
-                # a line on the schedule page we do not understand: do not trust the page
-                logger.info("GL location schedule: unreadable line on the schedule page, not used: %r", ln.strip()[:90])
-                return []
-            rows.append({
-                "number": str(int(m.group("num"))),
-                "address": re.sub(r"\s+", " ", m.group("street")).strip().title(),
-                "city": re.sub(r"\s+", " ", m.group("city")).strip().title(),
-                "state": m.group("state").upper(),
-                "zip": m.group("zip"),
-            })
+            if _HEADING_RE.match(ln):
+                second_reading = True        # the same page again, as OCR wrote it
+                continue
+            r = _row(ln)
+            if r:
+                if not (second_reading and any(x["number"] == r["number"] for x in page_rows)):
+                    page_rows.append(r)
+                continue
+            if second_reading:
+                if not _ADDRESS_TAIL_RE.search(ln):
+                    continue                 # a column heading, a form number, a location number alone
+                flat = _squash(ln)
+                if any(_squash(x["address"]) in flat and x["zip"] in flat for x in page_rows):
+                    continue                 # a row already read, laid out another way
+            # a line on the schedule page we do not understand: do not trust the page
+            logger.info("GL location schedule: unreadable line on the schedule page, not used: %r", ln.strip()[:90])
+            return []
+        rows.extend(page_rows)
     if not rows:
         return []
     seen, out = set(), []
     for r in rows:                      # the same schedule printed twice (quote and specimen policy)
-        key = (r["number"], re.sub(r"[^a-z0-9]", "", r["address"].lower()), r["zip"])
+        key = (r["number"], _squash(r["address"]), r["zip"])
         if key not in seen:
             seen.add(key)
             out.append(r)
