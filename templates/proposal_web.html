@@ -2390,7 +2390,9 @@ function renderEmailExclusionCheck(d) {
     if (!lines.length) { box.classList.add('hidden'); box.innerHTML = ''; return; }
     const missing = d.missing_exclusions || [];
     let html = `<div style="font-weight:600;margin-bottom:0.25rem;">Key exclusions called out in this email</div>`;
-    html += lines.map(c => `<div><span style="color:var(--gray-600);">${escHtml(c.coverage)}:</span> ${c.key_exclusions.map(escHtml).join('; ')}</div>`).join('');
+    // an exclusion that came from the highlights, not from the forms list, is marked
+    html += lines.map(c => `<div><span style="color:var(--gray-600);">${escHtml(c.coverage)}:</span> ${c.key_exclusions.map(x =>
+        escHtml(x) + ((c.stated_exclusions || []).includes(x) ? ' <em>(from your highlights)</em>' : '')).join('; ')}</div>`).join('');
     if (ctx.sublimit_note) html += `<div style="margin-top:0.25rem;font-style:italic;">${escHtml(ctx.sublimit_note)}</div>`;
     if (missing.length) {
         html += `<div style="margin-top:0.4rem;color:#ac1534;font-weight:600;">Not found in the draft, add before sending: ${missing.map(escHtml).join('; ')}</div>`;
