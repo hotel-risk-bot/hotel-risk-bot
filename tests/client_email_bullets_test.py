@@ -120,7 +120,8 @@ check(b[1].startswith("Umbrella/Excess excludes Abuse or Molestation, Communicab
 check(not any("please" in x.lower() for x in b), b)
 check("Total Pollution (with a Building Heating, Cooling and Dehumidifying Equipment exception and a Hostile "
       "Fire exception)" in b[1], b[1])
-check(b[1].endswith(", and Sublimits of Insurance.") and "No Coverage" not in b[1], b[1])
+# Dec 22 2026 review: "excludes ... Sublimits of Insurance" said nothing to an owner
+check(b[1].endswith(", and Coverage Subject to Sublimits in Underlying Insurance.") and "No Coverage" not in b[1], b[1])
 
 # 2b. topic wording
 check(ce._exclusion_topic("EXCLUSION - ASSAULT OR BATTERY") == "Assault or Battery", "A&B topic")

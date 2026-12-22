@@ -202,6 +202,13 @@ def _exclusion_topic(desc):
     if not t:
         return ""
     t = _title_topic(t)
+    # "Absolute Firearm(S)" (Scottsdale UTS-650, Cherry Hospitality, Dec 22 2026): a plural
+    # marker is not a capital
+    t = re.sub(r"\((S|ES|IES)\)", lambda x: x.group(0).lower(), t)
+    # "... excludes Sublimits" says nothing to an owner; Stefan's own wording for this exclusion
+    # is "Coverage Subject to Sublimits ... in Underlying Insurance"
+    if re.fullmatch(r"sublimits?(?:\s+of\s+insurance)?", t, re.I):
+        t = "Coverage Subject to Sublimits in Underlying Insurance"
     if tail:
         tail = re.sub(r"\bexceptions?\b", lambda x: x.group(0).lower(), _title_topic(tail, lead_small=True),
                       flags=re.I)
@@ -242,27 +249,135 @@ def _key_exclusions(cov, coverage_key=None):
 
 
 _SUBLIMIT_LIMIT_RE = re.compile(r"assault|battery|abuse|molestation|trafficking|liquor|firearm", re.I)
+_OCCURRENCE_RE = re.compile(r"each\s+occurrence|per\s+occurrence|occurrence\s+limit", re.I)
+
+
+def _each_occurrence(cov):
+    """The policy's each-occurrence limit as a number, 0 when the limits do not state one."""
+    for lim in (cov.get("limits") or []):
+        if isinstance(lim, dict):
+            desc = str(lim.get("description") or "")
+            if _OCCURRENCE_RE.search(desc) and not _SUBLIMIT_LIMIT_RE.search(desc):
+                amt = _num(lim.get("limit") or lim.get("amount"))
+                if amt:
+                    return amt
+    return 0.0
 
 
 def _underlying_sublimits(coverages):
     """GL / liquor limits that are sublimited (A&B $300K etc.) - the excess
-    'sublimits or reduced limits' exclusion bites exactly here."""
+    'sublimits or reduced limits' exclusion bites exactly here.
+
+    Dec 22 2026 review: the extraction puts "Assault and Battery - Each Event" in the coverage's
+    `limits` (the Coverage Limits table), which this never read, so the sentence was left out for
+    those quotes. A row from `limits` counts only when its amount is below the policy's
+    each-occurrence limit; a coverage written at the full limit is not a sublimit."""
     out, seen = [], set()
     for key, cov in (coverages or {}).items():
         if not isinstance(cov, dict) or not (key.startswith("general_liability") or key.startswith("liquor")):
             continue
-        for lim in (cov.get("coverage_limits") or []) + (cov.get("additional_coverages") or []):
+        if cov.get("optional"):
+            continue                                   # an option that is not in the program
+        occ = _each_occurrence(cov)
+        rows = [(lim, False) for lim in (cov.get("coverage_limits") or []) + (cov.get("additional_coverages") or [])]
+        rows += [(lim, True) for lim in (cov.get("limits") or [])]
+        for lim, below_occurrence in rows:
             if not isinstance(lim, dict):
                 continue
             desc = str(lim.get("description") or "").strip()
             amt = str(lim.get("limit") or lim.get("amount") or "").strip()
-            if desc and amt and "$" in amt and _SUBLIMIT_LIMIT_RE.search(desc):
-                label = re.sub(r"\s*[-\u2013]\s*(each occurrence|aggregate|per occurrence).*$", "", desc, flags=re.I)
-                k = label.lower()
-                if k not in seen:
-                    seen.add(k)
-                    out.append(f"{amt} {label} limit")
+            if not (desc and amt and "$" in amt and _SUBLIMIT_LIMIT_RE.search(desc)):
+                continue
+            if below_occurrence and not (occ and 0 < _num(amt) < occ):
+                continue
+            label = re.sub(r"\s*[-\u2013\u2014]\s*(each occurrence|aggregate|per occurrence|each event|each act|"
+                           r"each claim|each common cause).*$", "", desc, flags=re.I)
+            k = label.lower()
+            if k not in seen:
+                seen.add(k)
+                out.append(f"{amt} {label} limit")
     return out
+
+
+# ---------------------------------------------------------------------------
+# Exclusions Stefan states in his highlights (Cherry Hospitality, Dec 22 2026: "The umbrella
+# excludes assault & battery, abuse and human trafficking"). The exclusion bullets are built
+# from the forms list, and the bullet the model wrote from his sentence was replaced by them,
+# so an exclusion the forms list does not name (assault & battery there) never reached the
+# email. A sentence that names a line of coverage and says it excludes something now adds the
+# missing topics to that line's bullet.
+# ---------------------------------------------------------------------------
+_STATED_TOPICS = (
+    ("Assault & Battery", re.compile(r"assault\s*(?:&|and|or|and/or|/)\s*battery|\ba\s*&\s*b\b|\bassault\b", re.I)),
+    ("Abuse & Molestation", re.compile(r"\babuse\b|molestation", re.I)),
+    ("Human Trafficking", re.compile(r"trafficking", re.I)),
+    ("Firearms", re.compile(r"firearms?|\bguns?\b|\bweapons?\b", re.I)),
+    ("Sexual Misconduct", re.compile(r"sexual\s+misconduct", re.I)),
+    ("Liquor Liability", re.compile(r"\bliquor\b", re.I)),
+    ("Communicable Disease", re.compile(r"communicable\s+disease", re.I)),
+    ("Cannabis", re.compile(r"cannabis|marijuana", re.I)),
+    ("Bed Bugs", re.compile(r"bed\s?bugs?", re.I)),
+    ("Total Pollution", re.compile(r"pollution", re.I)),
+)
+_STATED_LINES = (                      # first match wins: "umbrella liability" is the umbrella
+    (re.compile(r"umbrella|\bexcess\b", re.I), lambda name: _is_tower_line(name)),
+    (re.compile(r"\bproperty\b", re.I), lambda name: name.lower().startswith("property")),
+    (re.compile(r"\bliquor\s+(?:liability\s+)?policy\b", re.I), lambda name: name.lower().startswith("liquor")),
+    (re.compile(r"general\s+liability|\bgl\b|\bliability\b", re.I), lambda name: name.lower().startswith("general liability")),
+)
+_NOT_EXCLUDED_RE = re.compile(
+    r"\b(?:not|no\s+longer|never|doesn['\u2019]?t|does\s+not|isn['\u2019]?t|aren['\u2019]?t|without|removed?|deleted?|bought\s+back)\b"
+    r"[^.;]{0,40}\bexclu|\bno\s+[^.;]{0,30}\bexclusions?\b", re.I)
+_PASSIVE_EXCL_RE = re.compile(r"^(.*?)\b(?:is|are|remains?|stays?|was|were)\s+(?:still\s+|also\s+|now\s+)?excluded\b", re.I)
+_ACTIVE_EXCL_RE = re.compile(r"\bexclud(?:es|e|ing)\b|\bexclusions?\s+(?:for|of|on)\b", re.I)
+_CLAUSE_END_RE = re.compile(r"\b(?:but|however|although|though|so\s+we|we\s|i\s|which|unless|except)\b", re.I)
+
+
+def stated_exclusions(highlights, line_names):
+    """{line name: [topic, ...]} for the exclusions Stefan's highlights state for a line of
+    coverage that is in the proposal. Only sentences that name the line; a sentence that says
+    something is not excluded, or that names no line, is left to the model's wording."""
+    out = {}
+    for sentence in re.split(r"(?<=[.!?;])\s+|\n+", str(highlights or "")):
+        sentence = " ".join(sentence.split())
+        if not sentence or _NOT_EXCLUDED_RE.search(sentence):
+            continue
+        passive = _PASSIVE_EXCL_RE.match(sentence)
+        active = _ACTIVE_EXCL_RE.search(sentence)
+        if passive:
+            clause = passive.group(1)
+        elif active:
+            clause = sentence[active.end():]
+            cut = _CLAUSE_END_RE.search(clause)
+            clause = clause[:cut.start()] if cut else clause
+        else:
+            continue
+        subject = sentence[:active.start()] if (active and not passive) else sentence
+        line = None
+        for rx, belongs in _STATED_LINES:
+            if rx.search(subject):
+                line = next((n for n in line_names if belongs(n)), None)
+                break
+        if not line:
+            continue
+        for topic, rx in _STATED_TOPICS:
+            if rx.search(clause) and topic not in out.setdefault(line, []):
+                out[line].append(topic)
+    return {k: v for k, v in out.items() if v}
+
+
+def _add_stated_exclusions(lines, highlights):
+    """Add each stated topic the line's forms-list exclusions do not already cover."""
+    stated = stated_exclusions(highlights, [e["coverage"] for e in lines])
+    for e in lines:
+        added = []
+        for topic in stated.get(e["coverage"], []):
+            rx = dict(_STATED_TOPICS)[topic]
+            if not any(rx.search(str(x)) for x in e.get("key_exclusions") or []):
+                e.setdefault("key_exclusions", []).append(topic)
+                added.append(topic)
+        if added:
+            e["stated_exclusions"] = added
 
 
 def _key_limit(cov):
@@ -515,16 +630,83 @@ _EXCL_BULLET_RE = re.compile(r"\bexcludes?\b|\bexclusions?\b", re.I)
 _KEEP_BULLET_RE = re.compile(r"recommended but not included|supplemental applications|deductible", re.I)
 
 
+# A bullet that mentions an exclusion and says something more is Stefan's highlight, not a list
+# of exclusions ("The policy excludes firearms, but an optional Active Assailant policy picks up
+# that exposure"). It used to be taken out with the lists, and the highlight was lost.
+_SAYS_MORE_RE = re.compile(
+    r"\b(?:but|however|although|so\s+we|we\s+(?:have\s+|also\s+)?(?:included|added|quoted)|optional|option|options"
+    r"|pick(?:s|ed)?\s+up|to\s+address|addresses|as\s+it\s+was|like\s+the\s+expiring|same\s+as|available|instead"
+    r"|expiring)\b", re.I)
+
+
 def _is_exclusion_line(st):
-    """True for a line the model wrote to state exclusions: a bullet that says excludes /
-    exclusions, or any line that opens 'Please note ... exclud...' (it may still write one)."""
+    """True for a line the model wrote to list exclusions: a bullet that says excludes /
+    exclusions and nothing more, or any line that opens 'Please note ... exclud...' (it may
+    still write one). These are replaced by the bullets built from the forms list."""
     is_bullet = st[:1] in ("-", "\u2022", "*")
     t = st.lstrip("-\u2022* ").strip()
     if not t or _KEEP_BULLET_RE.search(t):
         return False
     if t.lower().startswith("please note") and "exclud" in t.lower():
         return True
-    return is_bullet and bool(_EXCL_BULLET_RE.search(t))
+    return is_bullet and bool(_EXCL_BULLET_RE.search(t)) and not _SAYS_MORE_RE.search(t)
+
+
+# ---------------------------------------------------------------------------
+# Clean text for pasting into Outlook (Stefan, Dec 22 2026: "format for copy paste is
+# important to keep it clean looking"). Whatever the model returns, the body leaves here as:
+# one paragraph per line, one blank line between paragraphs, bullets as "- " with no blank
+# lines between them, single spaces, no markdown, no odd characters, whole dollars without .00.
+# ---------------------------------------------------------------------------
+_ZERO_CENTS_RE = re.compile(r"(\$\s?\d{1,3}(?:,\d{3})+|\$\s?\d+)\.00(?!\d)")
+_BULLET_RE = re.compile(r"^\s*(?:[-\u2022\u00b7\u25aa\u25cf\u2023\u2043*\u2013\u2014]|\d{1,2}[.)])\s+(?=\S)")
+_INVISIBLE_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]")
+
+
+def _whole_dollars(text):
+    """$62,812.00 -> $62,812; $44,696.70 keeps its cents."""
+    return _ZERO_CENTS_RE.sub(r"\1", text or "")
+
+
+def clean_for_paste(body):
+    text = (body or "").replace("\r\n", "\n").replace("\r", "\n")
+    text = _INVISIBLE_RE.sub("", text).replace("\u00a0", " ").replace("\u202f", " ").replace("\t", " ")
+    lines = []
+    for ln in text.split("\n"):
+        is_bullet = bool(_BULLET_RE.match(ln))
+        ln = _BULLET_RE.sub("", ln) if is_bullet else re.sub(r"^\s*#{1,6}\s+", "", ln)
+        ln = re.sub(r"\*\*(.+?)\*\*|__(.+?)__", lambda m: m.group(1) or m.group(2), ln)     # bold
+        ln = ln.replace("`", "")
+        ln = re.sub(r"(?<=\d)\s*[\u2013\u2014]\s*(?=\d)", "-", ln)                         # 2019–2021
+        ln = re.sub(r"\s*[\u2013\u2014]\s*", " - ", ln)                                     # no long dashes
+        ln = " ".join(ln.split())
+        lines.append(("- " + ln) if (is_bullet and ln) else ln)
+    out = []
+    for i, ln in enumerate(lines):
+        if not ln:
+            prev = next((x for x in reversed(out) if x), "")
+            nxt = next((x for x in lines[i + 1:] if x), "")
+            if not out or not out[-1]:
+                continue                                # leading or repeated blank line
+            if nxt.startswith("- ") and (prev.startswith("- ") or prev.endswith(":")):
+                continue                                # inside the list, or between its lead-in and it
+            out.append("")
+            continue
+        if out and out[-1]:
+            prev = out[-1]
+            if prev.startswith("- ") and not ln.startswith("- "):
+                if ln[:1].islower():
+                    out[-1] = prev + " " + ln           # a bullet the model wrapped onto a second line
+                    continue
+                out.append("")                          # the list has ended
+            elif not prev.startswith("- ") and not ln.startswith("- "):
+                out.append("")                          # two paragraphs run together
+            elif ln.startswith("- ") and not prev.startswith("- ") and not prev.endswith(":"):
+                out.append("")                          # a list that follows a paragraph
+        out.append(ln)
+    while out and not out[-1]:
+        out.pop()
+    return _whole_dollars("\n".join(out))
 
 
 def apply_exclusion_bullets(body, bullets):
@@ -608,6 +790,8 @@ def build_email_context(data, answers=None):
 
         entry = {
             "_rank": _line_rank(key),
+            "_key": key,
+            "_proposed": proposed,
             "coverage": _email_label(key, label),
             "carrier": "" if _no_names else
                        (_proper_case(_short_carrier(_clean_carrier_name(cov.get("carrier", "")))) or "TBD"),
@@ -652,6 +836,34 @@ def build_email_context(data, answers=None):
 
     not_quoted = [c["coverage"] for c in optional_lines if not c["proposed_premium"]]
     optional_lines = [c for c in optional_lines if c["proposed_premium"]]
+
+    # Exclusions Stefan states in his highlights join that line's bullet (see stated_exclusions)
+    _add_stated_exclusions(lines, answers.get("highlights"))
+
+    # An optional quote that is another quote of a line already in the proposal (General
+    # Liability Option 2 beside General Liability) is an alternative to that line, not an extra
+    # coverage: the email gives its premium against the proposed line and does not call it
+    # recommended (Cherry Hospitality, Dec 22 2026: "I have an option to include these coverage
+    # but it's a lot more premium" came out as "I recommend ...").
+    _included = {e["_key"]: e for e in lines}
+    for o in optional_lines:
+        _am = re.fullmatch(r"([a-z][a-z0-9_]*?)_alt_(\d+)", o["_key"])
+        _base = _included.get(_am.group(1)) if _am else None
+        if _base and _base["_proposed"] and o["_proposed"]:
+            _diff = o["_proposed"] - _base["_proposed"]
+            o["alternative_to"] = _base["coverage"]
+            o["base_premium"] = _base["proposed_premium"]
+            o["premium_difference"] = (f"{fmt_currency_cents(abs(_diff))} {'more' if _diff > 0 else 'less'}"
+                                       if abs(_diff) >= 0.005 else "the same premium")
+            continue
+        # An optional excess layer beside a proposed umbrella is an excess option, not an extra
+        # coverage. The data does not say whether it would replace the umbrella or sit above it
+        # (on Cherry the "2nd Excess Layer" was a second umbrella quote), so the email follows
+        # Stefan's highlights on that and otherwise calls it an optional excess quote.
+        _tower = next((e for e in lines if _is_tower_line(e["coverage"]) and e["_proposed"]), None)
+        if _tower and o["_key"].startswith(("umbrella", "excess_liability")) or (_tower and o["_key"] == "excess"):
+            o["excess_option_beside"] = _tower["coverage"]
+            o["base_premium"] = _tower["proposed_premium"]
 
     _loc_count, _tiv = _location_summary(data)
 
@@ -783,6 +995,9 @@ Rules:
 - Never write a name, carrier, coverage or any other word in all capitals. Hotel and carrier names are given in normal case; keep them that way. Acronyms stay as given: TRIA, EPLI, TIV, HNOA.
 - Never write "Please note", "Please be advised" or "Please be aware", and never open a sentence or bullet with "Please". State each point directly: "Property policy excludes ...", not "Please note the Property policy excludes ...". Use the word "please" only where Stefan's highlights or instruction use it.
 - Warm and direct. No "I hope this email finds you well." No corporate padding. Keep the whole email under about 200 words; the key exclusion bullets do not count toward that.
+- State each exclusion once. The KEY EXCLUSION BULLETS already list them, so never repeat an exclusion inside a deductible bullet or anywhere else. When a highlight says something more about one (it was also excluded on the expiring policy, or a coverage was added to pick up the exposure), give that its own short bullet right after the exclusion bullets, without listing the exclusions again.
+- Highlights are Stefan's own words to this client. Keep what they mean and how strongly they say it: an option he says he has is available, not recommended; a premium he calls a lot more is a lot more. Where he describes an optional or alternative quote differently from its label in the facts ("the umbrella" for "2nd Excess Layer"), use his description. Never add a recommendation, a reason or a benefit he did not give.
+- The email is pasted into Outlook as plain text, so keep it clean: every bullet starts with a hyphen and one space and stays on one line; no blank line between bullets; exactly one blank line between paragraphs; no indentation, tabs, numbering, sub-bullets, bold, italics, headings or tables; single spaces only. Write whole-dollar amounts without ".00" ($62,812, not $62,812.00) and keep the cents when there are any ($44,696.70).
 
 Return exactly two parts:
 SUBJECT: <the subject line given in the facts, exactly>
@@ -810,10 +1025,12 @@ def _context_to_prompt(ctx):
         out.append("STATE THIS IN THE INTRO: " + ", ".join(size))
 
     t = ctx["totals"]
-    if ctx["has_expiring"] and t["dollar_change"]:
+    if ctx["has_expiring"] and t["dollar_change"] and t["direction"] == "flat":
+        out.append(f"HEADLINE: total premium {t['proposed']}, the same as expiring. Say the premium is unchanged.")
+    elif ctx["has_expiring"] and t["dollar_change"]:
         out.append(
             f"HEADLINE: total premium {t['proposed']} versus expiring {t['expiring']}, "
-            f"a {t['direction']} of {t['dollar_change']} ({t['pct_change']})."
+            f"{'an' if t['direction'] == 'increase' else 'a'} {t['direction']} of {t['dollar_change']} ({t['pct_change']})."
         )
     elif t["proposed"]:
         out.append(f"Total proposed premium {t['proposed']}. No expiring premium on file, so do not reference any change.")
@@ -852,15 +1069,34 @@ def _context_to_prompt(ctx):
         for b in _bullets:
             out.append(f"- {b}")
 
+    _closing = '"Supplemental applications may be needed to finalize quotes for the optional coverages."'
+    alts = [c for c in ctx["optional_coverages"] if c.get("alternative_to") or c.get("excess_option_beside")]
     rec = [f"{c['coverage']} (quoted separately at {c['proposed_premium']})"
-           for c in ctx["optional_coverages"]]
+           for c in ctx["optional_coverages"] if c not in alts]
     rec += [f"{name} (not yet quoted)" for name in ctx.get("not_quoted") or []]
+    if alts:
+        _alt_bits = []
+        for c in alts:
+            if c.get("alternative_to"):
+                _alt_bits.append(f"{c['coverage']} at {c['proposed_premium']}, against {c['base_premium']} for the "
+                                 f"proposed {c['alternative_to']} ({c['premium_difference']})")
+            else:
+                _alt_bits.append(f"{c['coverage']} at {c['proposed_premium']}, an optional excess quote; the proposed "
+                                 f"{c['excess_option_beside']} is {c['base_premium']}, and the facts do not say whether "
+                                 f"this quote would replace it or sit above it, so follow Stefan's highlights on that "
+                                 f"and otherwise call it an optional excess quote")
+        out.append("")
+        out.append("ALTERNATIVE QUOTES for a line that is already in the proposal, NOT included in the total premium: "
+                   + "; ".join(_alt_bits)
+                   + ". Give these ONE bullet after the exclusion bullets: each is available at that premium, and how "
+                     "that compares with the proposed line. Say what an alternative adds or changes only where "
+                     "Stefan's highlights say so, in his terms. Never call an alternative recommended."
+                   + ("" if rec else f" Close that bullet with: {_closing}"))
     if rec:
         out.append("")
         out.append("RECOMMENDED OPTIONAL COVERAGES, not included in the total premium: " + ", ".join(rec)
                    + ". The email's final key-points bullet must list these as recommended but not included in the "
-                     'total premium and close with: "Supplemental applications may be needed to finalize quotes '
-                     'for the optional coverages."')
+                     f"total premium and close with: {_closing}")
 
     if ctx.get("highlights"):
         out.append("")
@@ -870,7 +1106,7 @@ def _context_to_prompt(ctx):
         out.append("")
         out.append(f"Sign-off flavor to use before his name: {ctx['signoff']}")
 
-    return "\n".join(out)
+    return _whole_dollars("\n".join(out))
 
 
 # The model that writes the client email (Nov 24 2026, Stefan: "update with better model").
@@ -954,12 +1190,13 @@ def draft_email(ctx, instruction=None, previous=None, model=None):
     # Deterministic finish (Nov 4 2026): each line's key exclusions are their own bullet, exactly
     # as built from the forms (so none can be dropped or merged - the Sep 16 2026 guarantee), the
     # subject carries the corporate name, acronyms keep their capitals.
-    result["body"] = _fix_acronyms(apply_exclusion_bullets(result.get("body", ""),
+    result["body"] = _fix_acronyms(apply_exclusion_bullets(clean_for_paste(result.get("body", "")),
                                                            ctx.get("exclusion_bullets") or exclusion_bullets(ctx)))
     if not (instruction and re.search(r"\bplease\b", instruction, re.I)):
         result["body"] = drop_please_lead(result["body"])
     if ctx.get("carrier_names_withheld"):
         result["body"] = withhold_carriers(result["body"], ctx)
+    result["body"] = clean_for_paste(result["body"])        # clean text for pasting into Outlook
     if ctx.get("subject") and not (instruction and re.search(r"\bsubject\b", instruction, re.I)):
         result["subject"] = ctx["subject"]
     result["subject"] = _fix_acronyms(result.get("subject", ""))

@@ -6548,6 +6548,10 @@ def _pc_word(word, first, prev, nxt, sentence):
         return word
     if "(" in body[1:]:                       # A-(VIII), WIND(PD) -> re-case each part
         head, _, rest = body.partition("(")
+        if rest.upper() in ("S", "ES", "IES") and trail.startswith(")"):
+            # FIREARM(S) -> Firearm(s): a plural marker, not the compass point S (Scottsdale
+            # UTS-650 printed "Absolute Firearm(S) Exclusion" on Cherry Hospitality, Dec 22 2026)
+            return lead + _pc_word(head, first, prev, nxt, sentence) + "(" + rest.lower() + trail
         return lead + _pc_word(head, first, prev, nxt, sentence) + "(" + _pc_word(rest, False, "", nxt, sentence) + trail
     letters = [c for c in body if c.isalpha()]
     if not letters or any(c.isdigit() for c in body):
@@ -6633,6 +6637,7 @@ def _proper_case(text):
     return _PC_CAPS_RUN_RE.sub(_run, text)
 
 
+_PLURAL_MARK_RE = re.compile(r"(?<=[a-z])\((?:S|ES|IES)\)")
 _USD_AMOUNT_RE = re.compile(r"\b(?:USD|US\$)\s?(?=\d)", re.I)
 _USD_WORD_RE = re.compile(r"\bUSD\s+(?=(?:Included|Not Covered|Not Insured|Excluded|Nil)\b)", re.I)
 
@@ -6646,7 +6651,8 @@ def _tidy_text(value, key=""):
     v = _USD_AMOUNT_RE.sub("$", value)
     v = _USD_WORD_RE.sub("", v)
     v = _PC_CENTS_RE.sub(r"\1", v)
-    return _proper_case(v)
+    # "Firearm(S)" -> "Firearm(s)": a plural marker after a lower-case word is not a capital
+    return _PLURAL_MARK_RE.sub(lambda m: m.group(0).lower(), _proper_case(v))
 
 
 def _sanitize_rows(rows, promote_key):
