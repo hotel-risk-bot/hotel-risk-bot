@@ -18,6 +18,8 @@ from docx.oxml import parse_xml
 import datetime
 import re
 
+import carrier_names
+
 # Constants and lookup tables extracted to separate module
 from proposal_constants import (
     ELECTRIC_BLUE, CLASSIC_BLUE, ARCTIC_GRAY, EGGSHELL, WHITE, CHARCOAL,
@@ -66,8 +68,8 @@ def _short_carrier_label(carrier):
     """Condense a full carrier name for use inside a table/section header.
     Keeps the first brand word(s) and strips suffixes like 'Insurance Company',
     'Specialty', 'Underwriters', 'Surplus Lines', legal suffixes, etc."""
-    if not carrier:
-        return ""
+    if not carrier or carrier_names.active():
+        return ""                 # no carrier names on this proposal: the quote is "Option N"
     import re
     c = _clean_carrier_name(str(carrier))
     # Drop trailing legal/structural terms — keep the recognizable brand.
@@ -218,6 +220,28 @@ def _name_every_quote(coverages, coverage_names):
         for _n, ak, label in sorted(by_base[fam]):
             out[ak] = label
     return out
+
+
+def _lines_written_by(data, carrier_name):
+    """'General Liability, Liquor Liability' for the lines of coverage a carrier writes on this
+    proposal; "" when none matches. Names a payment terms row when carrier names are left off
+    and the quote gave no policy type."""
+    want = _clean_carrier_name(str(carrier_name or "")).strip().lower()
+    if not want:
+        return ""
+    names = []
+    for key, cov in ((data.get("coverages") or {}) if isinstance(data, dict) else {}).items():
+        if not isinstance(cov, dict):
+            continue
+        have = _clean_carrier_name(str(cov.get("carrier") or "")).strip().lower()
+        if have and (have == want or have in want or want in have):
+            base, _n = _alt_parts(key)
+            label = {"umbrella": "Umbrella / Excess", "epli": "EPLI", "workers_comp": "Workers Compensation",
+                     "umbrella_layer_2": "2nd Excess Layer", "umbrella_layer_3": "3rd Excess Layer",
+                     "umbrella_layer_4": "4th Excess Layer"}.get(base or key) or _pretty_line(base or key)
+            if label not in names:
+                names.append(label)
+    return ", ".join(names)
 
 
 def lookup_am_best(carrier_name):
@@ -1565,7 +1589,9 @@ def generate_premium_summary(doc, data):
                     for run in p.runs:
                         run.font.color.rgb = color
                         run.font.bold = True
-    
+    if carrier_names.active():
+        carrier_names.drop_table_column(table, 1)
+
     # Optional coverages section below TOTAL
     if optional_rows:
         add_formatted_paragraph(doc, "", space_before=12)
@@ -1594,6 +1620,8 @@ def generate_premium_summary(doc, data):
                                       col_widths=[2.0, 2.5, 1.5],
                                       header_size=10, body_size=10,
                                       col_alignments=[None, None, WD_ALIGN_PARAGRAPH.RIGHT])
+        if carrier_names.active():
+            carrier_names.drop_table_column(opt_table, 1)
         add_formatted_paragraph(doc,
             "The recommended optional coverages shown above are presented for your "
             "consideration only; no coverage is bound and no quotes have been ordered. "
@@ -1665,13 +1693,16 @@ def generate_payment_options(doc, data):
             _g["mep"] = "; ".join(_g.pop("_mep"))
             filtered_opts.append(_g)
         if filtered_opts:
-            headers = ["Carrier — Policy Type", "Payment Terms", "Min. Earned Premium"]
+            _no_names = carrier_names.active()
+            headers = ["Policy Type" if _no_names else "Carrier — Policy Type", "Payment Terms", "Min. Earned Premium"]
             rows = []
             for po in filtered_opts:
                 carrier_name = po.get("carrier", "")
                 cov_type = po.get("coverage_type", "")
                 # Append coverage type after carrier name (e.g., "Kinsale — Property")
-                if cov_type:
+                if _no_names:
+                    carrier_display = str(cov_type or "").strip() or _lines_written_by(data, carrier_name) or "Policy"
+                elif cov_type:
                     carrier_display = f"{carrier_name} — {cov_type}"
                 else:
                     carrier_display = carrier_name
@@ -1786,7 +1817,7 @@ def generate_subjectivities(doc, data):
         if lines:
             has_subjectivities = True
             # Add carrier info with the coverage name
-            carrier = _clean_carrier_name(cov.get("carrier", ""))
+            carrier = "" if carrier_names.active() else _clean_carrier_name(cov.get("carrier", ""))
             header_text = f"{display_name} — {carrier}" if carrier else display_name
             add_subsection_header(doc, header_text)
             for txt in lines:
@@ -4041,6 +4072,8 @@ def generate_locations(doc, data):
         if _missing_liability_details:
             add_formatted_paragraph(doc, "", size=6)
             _gl_carrier_name = (gl_cov.get("carrier", "") or "").strip() or "the General Liability carrier"
+            if carrier_names.active():
+                _gl_carrier_name = "General Liability carrier's"
             _warn_p = doc.add_paragraph()
             _warn_p.paragraph_format.space_before = Pt(4)
             _warn_p.paragraph_format.space_after = Pt(2)
@@ -4424,9 +4457,11 @@ def generate_coverage_section(doc, data, coverage_key, display_name):
         ["Admitted Status", admitted],
         ["AM Best Rating", am_best],
     ]
+    if carrier_names.active():
+        carrier_rows = carrier_rows[1:]           # carrier names are left off this proposal
     
     # Add wholesaler if present
-    if cov.get("wholesaler"):
+    if cov.get("wholesaler") and not carrier_names.active():
         carrier_rows.append(["Wholesaler", cov["wholesaler"]])
     
     # Add policy form if present
@@ -5273,8 +5308,14 @@ def generate_coverage_section(doc, data, coverage_key, display_name):
                 rows.append([u.get("carrier", ""), u.get("coverage", ""), u.get("limits", "")])
             else:
                 rows.append([str(u), "", ""])
-        create_styled_table(doc, headers, rows, col_widths=[2.5, 2.5, 2.5],
-                          col_alignments={2: WD_ALIGN_PARAGRAPH.CENTER})
+        if carrier_names.active():
+            # Coverage and Limits only; a row the model returned as one string keeps its text
+            # (scrub_document takes any name out of it)
+            create_styled_table(doc, headers[1:], [[r[1] or r[0], r[2]] for r in rows], col_widths=[3.0, 4.5],
+                                col_alignments={1: WD_ALIGN_PARAGRAPH.CENTER})
+        else:
+            create_styled_table(doc, headers, rows, col_widths=[2.5, 2.5, 2.5],
+                              col_alignments={2: WD_ALIGN_PARAGRAPH.CENTER})
 
     # StarStone umbrella (Great Point): the minimum underlying limits the insured has to carry,
     # as the quote prints them (starstone_umbrella.py; Stefan, Dec 22 2026)
@@ -5341,9 +5382,13 @@ def generate_coverage_section(doc, data, coverage_key, display_name):
                 ])
             else:
                 rows.append([str(t), "", ""])
-        create_styled_table(doc, headers, rows,
-                          col_widths=[1.0, 3.2, 2.8],
-                          header_size=9, body_size=9)
+        if carrier_names.active():
+            create_styled_table(doc, ["Layer", "Limits"], [[r[0], r[2]] for r in rows],
+                                col_widths=[2.5, 4.5], header_size=9, body_size=9)
+        else:
+            create_styled_table(doc, headers, rows,
+                              col_widths=[1.0, 3.2, 2.8],
+                              header_size=9, body_size=9)
     
     # ── Terms & Conditions (program templates) ────────────────────────────
     _tc_src = cov.get("terms_conditions") or []
@@ -6132,9 +6177,15 @@ def generate_carrier_rating(doc, data):
         rows = []
         for carrier, info in carriers_seen.items():
             rows.append([carrier, info["rating"], info["admitted"], ", ".join(info["coverages"])])
-        create_styled_table(doc, headers, rows,
-                          col_widths=[2.5, 1.2, 1.3, 2.5],
-                          header_size=10, body_size=10)
+        if carrier_names.active():
+            # one row per carrier still, named by the lines it writes
+            create_styled_table(doc, ["Coverages", "AM Best Rating", "Admitted Status"],
+                                [[r[3], r[1], r[2]] for r in rows],
+                                col_widths=[4.0, 2.0, 1.5], header_size=10, body_size=10)
+        else:
+            create_styled_table(doc, headers, rows,
+                              col_widths=[2.5, 1.2, 1.3, 2.5],
+                              header_size=10, body_size=10)
 
 
 def generate_general_statement(doc):
@@ -6716,6 +6767,13 @@ def generate_proposal(data: dict, output_path: str) -> str:
     Returns:
         Path to the generated DOCX file
     """
+    # proposal_options.hide_carrier_names (review screen tick, Dec 22 2026): every page below
+    # leaves carrier names out while this block is open; see carrier_names.py
+    with carrier_names.withheld(data):
+        return _build_proposal(data, output_path)
+
+
+def _build_proposal(data: dict, output_path: str) -> str:
     _sanitize_for_render(data)
     logger.info(f"Generating proposal for: {data.get('client_info', {}).get('named_insured', 'Unknown')}")
     # An excess policy over the liquor liability alone is its own line, never an umbrella layer
@@ -6966,7 +7024,12 @@ def generate_proposal(data: dict, output_path: str) -> str:
     generate_hub_advantage(doc)
     generate_tria_disclosure(doc)
     generate_california_licenses(doc)
-    
+
+    # Carrier names off the finished pages (forms lists, subjectivities, payment terms, notes)
+    data.pop("carrier_names_report", None)
+    if carrier_names.active():
+        data["carrier_names_report"] = carrier_names.scrub_document(doc, data)
+
     # Save
     doc.save(output_path)
     logger.info(f"Proposal saved to: {output_path}")

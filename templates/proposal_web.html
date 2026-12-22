@@ -884,6 +884,20 @@
             </div>
         </div>
 
+        <!-- Proposal options (carrier_names.py) -->
+        <div class="card" id="proposal-options-card">
+            <h2>&#9881; Proposal Options</h2>
+            <label style="display:flex;align-items:flex-start;gap:0.6rem;font-size:0.9rem;cursor:pointer;">
+                <input type="checkbox" id="opt-hide-carriers" onchange="toggleHideCarriers()" style="margin-top:0.2rem;">
+                <span><strong>Remove carrier names</strong><br>
+                <span style="font-size:0.8rem;color:var(--gray-500);">Leaves the Carrier rows and columns off the proposal and takes carrier names out of the forms lists, subjectivities and payment terms. AM Best ratings and admitted status stay. The client email leaves them out too.</span></span>
+            </label>
+            <div class="form-group hidden" id="opt-hide-extra-wrap" style="margin:0.75rem 0 0 1.6rem;">
+                <label>Other names to remove (optional)</label>
+                <input type="text" id="opt-hide-extra" placeholder="e.g. a program or parent company name, separated by commas">
+            </div>
+        </div>
+
         <div class="action-bar">
             <button class="btn btn-outline" onclick="goToStep(1)">&#8592; Back to Upload</button>
             <button class="btn btn-success" id="btn-generate">
@@ -898,6 +912,7 @@
             <div style="font-size:4rem; margin-bottom:1rem;">&#9989;</div>
             <h2 style="justify-content:center; font-size:1.4rem; margin-bottom:0.5rem;">Proposal Generated Successfully</h2>
             <p style="color:var(--gray-500); margin-bottom:2rem;" id="download-filename"></p>
+            <div id="carrier-names-note" class="hidden" style="max-width:640px;margin:-1rem auto 1.5rem;text-align:left;font-size:0.8rem;border:1px solid var(--gray-300);border-radius:var(--radius);padding:0.6rem 0.85rem;"></div>
             <a class="btn btn-primary" id="btn-download" href="#" style="text-decoration:none; font-size:1rem; padding:0.85rem 2.5rem;">
                 &#11015; Download DOCX
             </a>
@@ -1453,6 +1468,13 @@ function populateReview() {
     if (_aeSel) _aeSel.value = _st.account_executive || 'maureen_harvey';
     var _amSel = document.getElementById('edit-associate-am');
     if (_amSel) _amSel.value = _st.associate_account_manager || '';
+    var _po = extractedData.proposal_options || {};
+    var _hc = document.getElementById('opt-hide-carriers');
+    if (_hc) {
+        _hc.checked = !!_po.hide_carrier_names;
+        document.getElementById('opt-hide-extra').value = _po.also_remove || '';
+        toggleHideCarriers();
+    }
 
     // Named insureds
     renderNamedInsureds();
@@ -2247,6 +2269,7 @@ document.getElementById('btn-generate').addEventListener('click', async () => {
         }
         showToast('Proposal generated!');
         goToStep(3);
+        renderCarrierNamesNote(genData.carrier_names);
         renderEmailQuestions();
 
     } catch (err) {
@@ -2254,6 +2277,36 @@ document.getElementById('btn-generate').addEventListener('click', async () => {
         showToast(isNetworkError(err) ? NETWORK_MSG : (err.message || 'Generation failed'), 'error');
     }
 });
+
+// -- Carrier names option --
+function hideCarriersOn() {
+    return !!(extractedData && extractedData.proposal_options && extractedData.proposal_options.hide_carrier_names);
+}
+
+function toggleHideCarriers() {
+    const on = document.getElementById('opt-hide-carriers').checked;
+    document.getElementById('opt-hide-extra-wrap').classList.toggle('hidden', !on);
+}
+
+function renderCarrierNamesNote(rep) {
+    const box = document.getElementById('carrier-names-note');
+    if (!box) return;
+    if (!rep || !rep.on) { box.classList.add('hidden'); box.innerHTML = ''; return; }
+    let html = '<div style="font-weight:600;">Carrier names are left off this proposal.</div>';
+    const kept = rep.kept || [], missed = rep.missed || [];
+    if (kept.length) {
+        html += '<div style="margin-top:0.3rem;color:#ac1534;">Check before sending: ' + kept.map(k =>
+            `"${escHtml(k.name)}" still appears ${k.count} time(s) on its own in the quote text (${escHtml(k.why)})`).join('; ') +
+            '. If a line means the carrier, edit it on the review screen and generate again.</div>';
+    }
+    if (missed.length) {
+        html += '<div style="margin-top:0.3rem;color:#ac1534;">Still on the proposal: ' + missed.map(escHtml).join('; ') + '.</div>';
+    }
+    box.style.borderColor = (kept.length || missed.length) ? '#ac1534' : '#3ebd3e';
+    box.style.background = (kept.length || missed.length) ? '#fee2e2' : '#f0fdf4';
+    box.innerHTML = html;
+    box.classList.remove('hidden');
+}
 
 // -- Client Email --
 const EMAIL_CARRIER_LINES = [
@@ -2270,7 +2323,8 @@ function renderEmailQuestions() {
     if (!box) return;
     const covs = (extractedData && extractedData.coverages) || {};
     const rows = EMAIL_CARRIER_LINES.filter(p => covs[p[0]]);
-    if (!rows.length) { box.innerHTML = ''; return; }
+    // carrier names are left off: the email names no carrier, expiring or proposed
+    if (!rows.length || hideCarriersOn()) { box.innerHTML = ''; return; }
     box.innerHTML = '<label style="font-size:0.8rem;">Expiring carriers</label>' +
         rows.map(p => `<div style="display:flex;gap:0.5rem;align-items:center;margin-top:0.35rem;">
             <span style="min-width:140px;font-size:0.8rem;color:var(--gray-500);">${p[1]}</span>
@@ -2380,6 +2434,13 @@ function syncVisualToData() {
     if (_aeSel2) extractedData.service_team.account_executive = _aeSel2.value;
     var _amSel2 = document.getElementById('edit-associate-am');
     if (_amSel2) extractedData.service_team.associate_account_manager = _amSel2.value;
+    var _hc2 = document.getElementById('opt-hide-carriers');
+    if (_hc2) {
+        extractedData.proposal_options = Object.assign({}, extractedData.proposal_options || {}, {
+            hide_carrier_names: _hc2.checked,
+            also_remove: _hc2.checked ? (document.getElementById('opt-hide-extra').value || '').trim() : '',
+        });
+    }
 
     // Sync expiring premiums into the data structure for the generator
     // The generator reads from 'expiring_premiums' directly, so ensure values are numeric
