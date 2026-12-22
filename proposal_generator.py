@@ -4430,8 +4430,10 @@ def generate_coverage_section(doc, data, coverage_key, display_name):
         carrier_rows.append(["Policy Form", cov["policy_form"]])
     
     # Add policy period if present
-    if cov.get("policy_period"):
-        carrier_rows.append(["Policy Period", cov["policy_period"]])
+    # A period the quote leaves open ("From: (TBD) To: (TBD)", Beazley, Dec 22 2026) is not printed.
+    _pp = str(cov.get("policy_period") or "").strip()
+    if _pp and re.search(r"\d", _pp):
+        carrier_rows.append(["Policy Period", _pp])
 
     # Program-template rows (program_templates.py: Starr property / PartnerRe umbrella)
     for _sr in (cov.get("summary_rows") or []):

@@ -262,13 +262,27 @@ def _name_words(name):
     return {w for w in re.findall(r"[a-z0-9]+", str(name or "").lower()) if w not in _NAME_NOISE and len(w) > 1}
 
 
-def _client_names(data):
+def _reference_names(data, quote, items):
+    """The names the quote's Named Insured is held against: the client name typed on the upload
+    screen, and any name of the proposal that another uploaded file also carries. A name that
+    only this quote supplies (the model can add the quote's own Named Insured to the list) is
+    not evidence that the quote is in the client's name."""
     ci = data.get("client_info") if isinstance(data.get("client_info"), dict) else {}
-    names = [ci.get("named_insured"), ci.get("dba"), data.get("client_name")]
+    others = " ".join(str(it.get("text") or "") for it in (items or [])
+                      if isinstance(it, dict) and it is not quote).lower()
+    refs = []
+    typed = str(data.get("client_name") or "").strip()
+    if typed:
+        refs.append(typed)
+    listed = [ci.get("named_insured"), ci.get("dba")]
     for k in ("named_insureds", "additional_named_insureds"):
         for n in (data.get(k) or []):
-            names.append(n.get("name") if isinstance(n, dict) else n)
-    return [str(n) for n in names if n and str(n).strip()]
+            listed.append(n.get("name") if isinstance(n, dict) else n)
+    for n in listed:
+        n = str(n or "").strip()
+        if len(n) > 3 and n not in refs and n.lower() in others:
+            refs.append(n)
+    return refs
 
 
 def _has_detail(cov):
@@ -435,7 +449,7 @@ def run_active_assailant_pass(data, items=None):
                     f"for {_fmt(o['premium'])})" for o in extra) + ". The proposal shows Option 1.")
         # A quote written in another name than the client's
         qn = facts.get("quote_named_insured")
-        names = _client_names(data)
+        names = _reference_names(data, quote, items)
         if qn and names:
             qw = _name_words(qn)
             if qw and not any(qw & _name_words(n) for n in names) and not any(
