@@ -2203,6 +2203,11 @@ The JSON structure should be:
       "total_premium": 0,
       "tria_premium": 0,
       "gl_deductible": "$X Per Occurrence (or $0 if none)",
+      "deductibles": [
+        {{"description": "General Liability - Bodily Injury & Property Damage", "amount": "$X Per Occurrence"}},
+        {{"description": "Liquor Liability", "amount": "$X Each Common Cause"}},
+        {{"description": "Employee Benefits Liability", "amount": "$X Each Employee"}}
+      ],
       "defense_basis": "In Addition to Limits or Within Limits",
       "limits": [
         {{"description": "Each Occurrence", "limit": "$X"}},
@@ -2365,8 +2370,12 @@ The JSON structure should be:
         {{"description": "Uninsured Motorist", "limit": "$X"}},
         {{"description": "Medical Payments", "limit": "$X"}}
       ],
+      "deductibles": [
+        {{"description": "Vehicle 1 - Comprehensive", "amount": "$X"}},
+        {{"description": "Vehicle 1 - Collision", "amount": "$X"}}
+      ],
       "vehicle_schedule": [
-        {{"year": "XXXX", "make": "Make", "model": "Model", "vin": "VIN", "garage_location": "Garaging zip or city"}}
+        {{"year": "XXXX", "make": "Make", "model": "Model", "vin": "VIN", "garage_location": "Garaging zip or city", "comprehensive_deductible": "$X", "collision_deductible": "$X"}}
       ],
       "drivers": [
         {{"name": "Driver name as printed", "points": "0"}}
@@ -2536,7 +2545,10 @@ IMPORTANT:
 - For General Liability forms_endorsements: This section is MANDATORY. Extract EVERY form and endorsement listed under "PRIMARY GENERAL LIABILITY FORMS & ENDORSEMENTS" or similar GL-specific forms schedule. These forms have form numbers starting with CG, AD, AI, DE, JA, IL (liability-specific), etc. Do NOT copy property forms (CP, MS PR, HSIC SP, HSIC PR, MS DEC, MS EBC) into the GL section. Each coverage type must have ONLY its own forms.
 - For Umbrella/Excess forms_endorsements: This section is MANDATORY and must be EXHAUSTIVE. Extract EVERY row of the umbrella/excess quote's "Forms", "Forms Schedule" or "Schedule of Forms and Endorsements" list - every exclusion, every condition, every notice, every jacket form - in the order listed, including rows whose description wraps onto a second line (join the wrapped text into one description). Never stop early and never summarize; 30-45 rows is normal for an excess quote. Every EXCLUSION row is critical (Assault or Battery, Sexual Misconduct, Total Firearms, Sublimits or Reduced Limits in Underlying Insurance, Communicable Disease, Punitive Damages, Care Custody or Control, Cyber/Data, PFAS, etc.). If the umbrella quote shares a forms schedule with GL (common with Admiral), extract the umbrella-specific forms. Do NOT copy property forms into the umbrella section.
 - FORMS SEPARATION RULE: Each coverage's forms_endorsements array must contain ONLY forms from that specific coverage's quote document. Property forms (CP, PR, MS PR, HSIC SP, HSIC PR, SSPN, LMA, NMA, 6133x forms) go ONLY in the property section. Houston Specialty EXCESS forms (HSIC CX ES ..., HSIC EX DS ..., CX 21 ..., CX 00 01) are UMBRELLA forms and go in the umbrella section. GL forms (CG, AD, AI, DE, JA forms) go ONLY in the general_liability section. Umbrella/excess forms (SCX, NXLL, CSXC forms) go ONLY in the umbrella section. EPLI forms (BR, EMD, EMO, EGD, PN forms) go ONLY in the epli section. Crime forms should contain ONLY crime/fidelity-specific forms (e.g., CR, bond, fidelity forms) — do NOT copy property, GL, umbrella, or EPLI forms into the crime section. When a single carrier (e.g., Coalition) provides both EPLI and Crime, extract separate forms for each — crime gets only crime-specific endorsements, EPLI gets only EPLI endorsements. Shared policy jacket forms (IL, EMN, EMJ) should go in the primary coverage only, not duplicated across both.
-- For General Liability limits: Extract ALL limits of liability listed on the quote, not just the standard 6 CGL limits. Many hotel GL policies include additional limits for Employee Benefits (Each Claim and Aggregate), Sexual Abuse (Each Act and Aggregate), Hired & Non-Owned Auto, and Assault & Battery (Each Event and Aggregate). Include EVERY limit line item shown on the carrier quote in the "limits" array. Also extract the ACTUAL dollar amounts from the quote - do not use defaults like $100,000 for Damage to Rented Premises or $5,000 for Medical Payments if the quote shows different amounts.
+- For General Liability limits: Extract ALL liability limits listed on the quote, not just the standard 6 CGL limits. Many hotel GL policies include additional limits for Employee Benefits (Each Claim and Aggregate), Sexual Abuse (Each Act and Aggregate), Hired & Non-Owned Auto, Assault & Battery (Each Event and Aggregate), and Liquor Liability (Each Common Cause and Aggregate) when liquor is quoted on the same policy. Include EVERY one of those limit line items in the "limits" array. Also extract the ACTUAL dollar amounts from the quote - do not use defaults like $100,000 for Damage to Rented Premises or $5,000 for Medical Payments if the quote shows different amounts.
+- For General Liability "limits" versus "additional_coverages": "limits" holds the liability limits above and nothing else. A separately listed coverage extension or coverage part that carries its own limit - for example Premises Pollution, Contractor's Pollution, Professional Liability, Business Interruption and Extra Expense, Workplace Violence and the items listed under it (Crisis Management, Funeral Assistance, Medical Expenses and similar), Innkeepers Liability, Breach Response - goes in "additional_coverages", one row per line the quote prints, each with its limit and its deductible, and is NOT repeated in "limits". A part the quote marks Not Covered goes in "additional_coverages" with limit "Not Covered".
+- For General Liability "deductibles": list EVERY deductible, retention or waiting period the quote prints for the coverages on this policy, one row each, naming the coverage it applies to: the general liability BI/PD deductible, liquor liability, employee benefits, assault & battery, abuse, hired & non-owned auto, pollution, workplace violence, the business interruption waiting period, and any other. Copy the amount with its basis as printed (for example "$2,500 Per Occurrence", "$2,500 Each Common Cause", "$5K Each Employee", "3 days"). "gl_deductible" stays the single general liability per-occurrence line. When the quote prints only that one deductible, "deductibles" has that one row.
+- For Commercial Auto "deductibles": list every deductible the quote prints. Where it shows them per vehicle, write one row per vehicle and coverage ("Vehicle 1 - Comprehensive", "Vehicle 1 - Collision"), numbered as the quote numbers its vehicles, plus any policy-level deductible (for example Personal Injury Protection). Put the same comprehensive and collision deductible on that vehicle's "vehicle_schedule" row.
 - For General Liability total_sales and schedule_of_classes exposure: The "total_sales" field must contain the ACTUAL total gross sales figure from the quote's rate basis line. Look for text like "Per $1,000 Gross Sales ($X)" or "Gross Sales: $X" and extract $X as total_sales. Do NOT fabricate or estimate per-class exposure amounts in schedule_of_classes - if the quote does not show individual per-class exposure breakdowns, leave the exposure field empty for each class entry. The total_sales field is the authoritative source for the Information Summary.
 - For EPLI / Employment Practices Liability / Management Liability (ProEx): Extract as coverage_type "epli". ProEx Management Liability proposals from carriers like Coalition, Travelers, or Hartford contain EPL coverage. Look for "Employment Practices", "EPL", "EPLI", "Management Liability", or "ProEx" in the document. Extract the carrier name, AM Best rating, premium, surplus lines tax, total_premium (premium + SLT only, no broker fees), defense provisions (Duty to Defend or Non-Duty to Defend), aggregate limit, third-party discrimination/harassment sublimit, additional defense limit, retention per claim, and all sublimits (wage & hour, workplace violence, immigration, WARN Act, biometric, employee privacy). Also extract notable endorsements like "Bodily Injury & Property Damage Exclusion" or "Physical or Sexual Abuse Exclusion" with their coverage detail (e.g., "Yes - absolute language"). CRITICAL: The ProEx/Management Liability PDF is a SEPARATE coverage from General Liability — do NOT merge EPLI data into the GL section.
 - EPLI CLAIMS-MADE DATES (ALWAYS extract when EPLI is present): "continuity_date" and "prior_pending_date" from the Declarations — Travelers EPL-2001 ITEM 5 shows "Prior and Pending Proceeding Date:" and "Continuity Date:" lines; capture the FULL text including separate "Claims for Wrongful Employment Practices" and "Claims for Third Party Wrongful Acts" dates. Also "extended_reporting_period" from ITEM 8 "LIABILITY COVERAGE EXTENDED REPORTING PERIOD" — capture the additional premium percentage and additional months (e.g. "75% additional premium / 12 additional months").
@@ -3874,6 +3886,15 @@ TEXT:
                     logger.info(f"GL location schedule read for {len(_gp)} coverage(s)")
             except Exception as _gp_err:
                 logger.warning(f"GL location schedule check failed (non-fatal): {_gp_err}")
+
+            # DEDUCTIBLES NET (Dec 21 2026): a GL or auto coverage that came back without its
+            # deductibles list gets it rebuilt from what the extraction does carry. See
+            # deductible_fill.py for the why (gpt-6.2-sol returns only the fields the schema names).
+            try:
+                from deductible_fill import fill_missing_deductibles
+                fill_missing_deductibles(data)
+            except Exception as _df_err:
+                logger.warning(f"Deductibles net failed (non-fatal): {_df_err}")
 
             # PREMIUM RECONCILIATION (Oct 12 2026): each coverage's premium / taxes / total
             # must agree with the figures printed on its own quote, and a line printed inside

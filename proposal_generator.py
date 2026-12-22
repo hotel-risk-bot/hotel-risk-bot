@@ -6573,6 +6573,13 @@ def generate_proposal(data: dict, output_path: str) -> str:
         run_excess_liquor(data)
     except Exception as _xl_err:
         logger.warning(f"Excess liquor pass skipped: {_xl_err}")
+    # A GL or auto coverage without its deductibles list gets it rebuilt from the extraction's own
+    # fields (also done after extraction; this covers sessions extracted before Dec 21 2026).
+    try:
+        from deductible_fill import fill_missing_deductibles
+        fill_missing_deductibles(data)
+    except Exception as _df_err:
+        logger.warning(f"Deductibles net skipped: {_df_err}")
     
     doc = Document()
     
