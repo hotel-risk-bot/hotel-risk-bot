@@ -15,6 +15,7 @@ import os
 import re
 import logging
 
+import carrier_names
 from proposal_generator import (
     _alt_label,
     _clean_carrier_name,
@@ -578,6 +579,9 @@ def build_email_context(data, answers=None):
     lines, optional_lines = [], []
     total_proposed = 0.0
     total_expiring = 0.0
+    # "Remove carrier names" is ticked for this proposal (carrier_names.py): the email names no
+    # carrier either, proposed or expiring.
+    _no_names = carrier_names.active()
 
     for key, cov in coverages.items():
         if not isinstance(cov, dict):
@@ -605,11 +609,12 @@ def build_email_context(data, answers=None):
         entry = {
             "_rank": _line_rank(key),
             "coverage": _email_label(key, label),
-            "carrier": _proper_case(_short_carrier(_clean_carrier_name(cov.get("carrier", "")))) or "TBD",
+            "carrier": "" if _no_names else
+                       (_proper_case(_short_carrier(_clean_carrier_name(cov.get("carrier", "")))) or "TBD"),
             "key_limit": _key_limit(cov),
             "deductibles": _deductibles(cov),
             "key_exclusions": _key_exclusions(cov, key),
-            "expiring_carrier": _proper_case(_short_carrier(expiring_carriers.get(key) or "")),
+            "expiring_carrier": "" if _no_names else _proper_case(_short_carrier(expiring_carriers.get(key) or "")),
             "proposed_premium": fmt_currency_cents(proposed) if proposed else "",
             "expiring_premium": fmt_currency_cents(exp) if exp else "",
             "dollar_change": "",
@@ -700,8 +705,40 @@ def build_email_context(data, answers=None):
         "corporate_name": _corp,
         "subject": email_subject(_corp, _dba or (_hotel if _hotel.lower() != _corp.lower() else ""), has_expiring),
     }
+    if _no_names:
+        ctx["carrier_names_withheld"] = True
+        _names = carrier_names.Names(data)
+        # "keep": short names that are also a location or insured name on this account, or an
+        # ordinary word; they stay where they stand alone, as on the proposal
+        ctx["withheld_names"] = {"carriers": _names.carriers, "extras": _names.extras,
+                                 "keep": [k["name"] for k in _names.kept]}
     ctx["exclusion_bullets"] = exclusion_bullets(ctx)
     return ctx
+
+
+_CARRIER_SENTENCE_RE = re.compile(r"^\s*(?:the\s+)?proposed\s+carriers?\s+(?:is|are)\b", re.I)
+
+
+def withhold_carriers(body, ctx):
+    """The email without carrier names, for a proposal generated with "remove carrier names"
+    ticked: the "Proposed carriers are ..." paragraph goes, and any carrier still named in a
+    sentence becomes "the carrier" (carrier_names.scrub, the same rules as the proposal)."""
+    w = ctx.get("withheld_names") or {}
+    names = carrier_names.Names(
+        carriers=w.get("carriers") or [], extras=w.get("extras") or [],
+        account=" \n ".join([str(ctx.get(k) or "") for k in ("hotel_name", "named_insured", "dba", "corporate_name")]
+                             + list(w.get("keep") or [])))
+    out, skip_blank = [], False
+    for ln in (body or "").split("\n"):
+        if _CARRIER_SENTENCE_RE.match(ln):
+            skip_blank = True                      # and the empty line that followed it
+            continue
+        if skip_blank and not ln.strip():
+            skip_blank = False
+            continue
+        skip_blank = False
+        out.append(carrier_names.scrub(ln, names) if ln.strip() else ln)
+    return "\n".join(out)
 
 
 _SYSTEM_PROMPT = """You write short renewal emails for Stefan Burkey, Hotel Franchise Practice Leader at HUB International, to the hotel owner or operator.
@@ -783,10 +820,16 @@ def _context_to_prompt(ctx):
     else:
         out.append("No premium totals available. Do not state any premium figures.")
 
+    _no_names = bool(ctx.get("carrier_names_withheld"))
+    if _no_names:
+        out.append("")
+        out.append("CARRIER NAMES ARE WITHHELD ON THIS PROPOSAL. This overrides step 3 of the structure and the "
+                   "rule to name the proposed carrier: do not name any insurance carrier anywhere in the email, "
+                   "and leave the \"Proposed carriers are ...\" sentence out entirely.")
     out.append("")
     out.append("Coverages, ALREADY IN THE ORDER TO PRESENT THEM:")
     for c in ctx["coverages"]:
-        bits = [f"- {c['coverage']}: proposed carrier {c['carrier']}"]
+        bits = [f"- {c['coverage']}" if _no_names else f"- {c['coverage']}: proposed carrier {c['carrier']}"]
         if c.get("expiring_carrier"):
             same = c["expiring_carrier"].lower()[:6] in (c["carrier"] or "").lower()
             bits.append(
@@ -915,6 +958,8 @@ def draft_email(ctx, instruction=None, previous=None, model=None):
                                                            ctx.get("exclusion_bullets") or exclusion_bullets(ctx)))
     if not (instruction and re.search(r"\bplease\b", instruction, re.I)):
         result["body"] = drop_please_lead(result["body"])
+    if ctx.get("carrier_names_withheld"):
+        result["body"] = withhold_carriers(result["body"], ctx)
     if ctx.get("subject") and not (instruction and re.search(r"\bsubject\b", instruction, re.I)):
         result["subject"] = ctx["subject"]
     result["subject"] = _fix_acronyms(result.get("subject", ""))

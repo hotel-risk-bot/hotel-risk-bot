@@ -1920,6 +1920,8 @@ def generate_doc(session_id):
             logger.error(f"Validation errors: {validation['errors']}")
         
         generate_proposal(gen_data, docx_path)
+        # what the "remove carrier names" option did (carrier_names.py); None when it is off
+        _names_report = gen_data.pop("carrier_names_report", None)
 
         session["status"] = "complete"
         session["docx_path"] = docx_path
@@ -1936,6 +1938,7 @@ def generate_doc(session_id):
             "filename": docx_filename,
             "download_url": f"/api/download/{session_id}",
             "docx_base64": docx_b64,
+            "carrier_names": _names_report,
         })
 
     except Exception as e:
@@ -1958,12 +1961,15 @@ def client_email_draft(session_id):
     payload = request.get_json(silent=True) or {}
     try:
         from client_email import build_email_context, draft_email
-        ctx = build_email_context(data, payload.get("answers"))
-        result = draft_email(
-            ctx,
-            instruction=payload.get("instruction"),
-            previous=payload.get("previous"),
-        )
+        import carrier_names
+        # with "remove carrier names" ticked the email names no carrier either
+        with carrier_names.withheld(data):
+            ctx = build_email_context(data, payload.get("answers"))
+            result = draft_email(
+                ctx,
+                instruction=payload.get("instruction"),
+                previous=payload.get("previous"),
+            )
         return jsonify({
             "subject": result.get("subject", ""),
             "body": result.get("body", ""),
