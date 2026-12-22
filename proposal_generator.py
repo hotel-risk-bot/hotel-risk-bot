@@ -1764,6 +1764,14 @@ def generate_subjectivities(doc, data):
         subs = cov.get("subjectivities") if isinstance(cov, dict) else None
         if isinstance(subs, (str, dict)):
             subs = [subs]
+        # A StarStone umbrella always carries its application answers (starstone_umbrella.py,
+        # Dec 22 2026); the extraction pass adds them, this covers a line that never saw it.
+        if isinstance(cov, dict):
+            try:
+                from starstone_umbrella import standing_subjectivities as _ss_standing
+                subs = _ss_standing(key, cov, list(subs or []))
+            except Exception as _ss_err:
+                logger.warning(f"StarStone answers skipped for {key} (non-fatal): {_ss_err}")
         if subs and _clean_subj:
             try:
                 subs, _rm, _ch = _clean_subj(key, cov, list(subs))
@@ -4318,6 +4326,42 @@ def generate_hotelbound_shared_limits(doc, data):
         "Per Location endorsement contained in the HotelBound quote, and accepts that limits are provided on a shared basis.")
 
 
+# What an optional line can carry and still be only an indication: who and how much (its row
+# under Recommended Optional Coverages) and housekeeping. Anything else with content is quote
+# detail - limits, deductibles, forms, exposures, a policy period.
+_OPTIONAL_INDICATION_KEYS = frozenset((
+    "carrier", "premium", "total_premium", "taxes_fees", "surplus_lines_tax", "stamping_fee",
+    "broker_fee", "policy_fee", "fees", "optional", "carrier_admitted", "am_best_rating",
+    "policy_number", "expiring_premium", "premium_check", "wholesaler",
+))
+_BLANK_WORDS = ("", "n/a", "na", "none", "tbd", "-", "—")
+
+
+def _has_content(value):
+    if isinstance(value, bool) or value is None:
+        return False
+    if isinstance(value, str):
+        return value.strip().lower() not in _BLANK_WORDS
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, dict):
+        return any(_has_content(v) for v in value.values())
+    if isinstance(value, (list, tuple, set)):
+        return any(_has_content(v) for v in value)
+    return True
+
+
+def _is_optional_placeholder(cov):
+    """True for a coverage ticked Optional that is only a premium indication, with no quote
+    behind it. It is listed under Recommended Optional Coverages and gets no section of its own
+    (Stefan, Dec 22 2026: optional coverages show quotes, not placeholders). An optional
+    coverage read from a quote keeps its section."""
+    if not isinstance(cov, dict) or not cov.get("optional"):
+        return False
+    return not any(_has_content(v) for k, v in cov.items()
+                   if k not in _OPTIONAL_INDICATION_KEYS and not str(k).startswith("_"))
+
+
 def generate_coverage_section(doc, data, coverage_key, display_name):
     """Generate a coverage section (Property, GL, Umbrella, WC, Auto)."""
     # Standard crime insuring clause names (fallback when GPT extraction is incomplete)
@@ -4349,6 +4393,10 @@ def generate_coverage_section(doc, data, coverage_key, display_name):
     limits = cov.get("coverage_limits", []) or []
     if not carrier.strip() and not premium and not total_premium and not limits:
         logger.info(f"Skipping phantom coverage section: {coverage_key} (no carrier, premium, or limits)")
+        return
+    if _is_optional_placeholder(cov):
+        logger.info(f"Optional coverage {coverage_key} is a premium indication with no quote detail: "
+                    f"listed under Recommended Optional Coverages, no section")
         return
     
     add_page_break(doc)
@@ -5218,6 +5266,33 @@ def generate_coverage_section(doc, data, coverage_key, display_name):
                 rows.append([str(u), "", ""])
         create_styled_table(doc, headers, rows, col_widths=[2.5, 2.5, 2.5],
                           col_alignments={2: WD_ALIGN_PARAGRAPH.CENTER})
+
+    # StarStone umbrella (Great Point): the minimum underlying limits the insured has to carry,
+    # as the quote prints them (starstone_umbrella.py; Stefan, Dec 22 2026)
+    try:
+        from starstone_umbrella import minimum_requirements_for, REQUIREMENTS_TITLE
+        _mur = minimum_requirements_for(coverage_key, cov)
+    except Exception as _mur_err:
+        logger.warning(f"Minimum underlying requirements skipped for {coverage_key}: {_mur_err}")
+        _mur = None
+    if _mur:
+        _mur_rows = []
+        for _mr in _mur.get("rows") or []:
+            if not isinstance(_mr, dict):
+                continue
+            _ml = _mr.get("limits")
+            _ml = [str(x).strip() for x in (_ml if isinstance(_ml, list) else [_ml]) if str(x or "").strip()]
+            if str(_mr.get("coverage") or "").strip() and _ml:
+                _mur_rows.append([str(_mr["coverage"]).strip(), "\n".join(_ml)])
+        if _mur_rows:
+            add_subsection_header(doc, REQUIREMENTS_TITLE)
+            _mur_L = WD_ALIGN_PARAGRAPH.LEFT
+            create_styled_table(doc, ["Coverage", "Minimum Retained Limit"], _mur_rows,
+                                col_widths=[2.9, 4.6], header_size=9, body_size=9,
+                                header_alignments={0: _mur_L, 1: _mur_L})
+            if str(_mur.get("footnote") or "").strip():
+                add_formatted_paragraph(doc, str(_mur["footnote"]).strip(), size=8, italic=True,
+                                        color=CHARCOAL, space_before=4, space_after=6)
 
     # Excess Liquor Liability: the hotels the quote limits it to (WG Hotel, Nov 24 2026: General
     # Star wrote it for the two hotels that serve alcohol, not for all seven)
@@ -6406,7 +6481,7 @@ def _pc_word(word, first, prev, nxt, sentence):
     `sentence` = sentence case (only the first word capitalised)."""
     lead = word[:len(word) - len(word.lstrip("([{\"'"))]
     body = word[len(lead):]
-    trail_n = len(body) - len(body.rstrip(")]}:;,.\"'"))
+    trail_n = len(body) - len(body.rstrip(")]}:;,.\"'*"))      # "CSL*": a footnote mark is not part of the word
     trail = body[len(body) - trail_n:] if trail_n else ""
     body = body[:len(body) - trail_n] if trail_n else body
     if not body:
