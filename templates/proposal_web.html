@@ -916,9 +916,11 @@
             <a class="btn btn-primary" id="btn-download" href="#" style="text-decoration:none; font-size:1rem; padding:0.85rem 2.5rem;">
                 &#11015; Download DOCX
             </a>
-            <div style="margin-top:2rem;">
+            <div style="margin-top:2rem;display:flex;gap:0.75rem;justify-content:center;flex-wrap:wrap;">
+                <button class="btn btn-outline" id="btn-back-review" onclick="backToReview()">&#8592; Back to Review &amp; Edit</button>
                 <button class="btn btn-outline" onclick="startNew()">Start New Proposal</button>
             </div>
+            <p style="color:var(--gray-500);font-size:0.78rem;max-width:560px;margin:0.9rem auto 0;">Back to Review &amp; Edit keeps this read: change an edit or an option, such as leaving carrier names off, and generate again. Download this version first; the next one takes its place here.</p>
         </div>
         <!-- Client Email -->
         <div class="card" style="text-align:left;">
@@ -2271,12 +2273,35 @@ document.getElementById('btn-generate').addEventListener('click', async () => {
         goToStep(3);
         renderCarrierNamesNote(genData.carrier_names);
         renderEmailQuestions();
+        noteEmailFromEarlierVersion();
 
     } catch (err) {
         hideLoading();
         showToast(isNetworkError(err) ? NETWORK_MSG : (err.message || 'Generation failed'), 'error');
     }
 });
+
+// -- Back to Review & Edit (Stefan, Dec 23 2026: "can I generate two times meaning generate
+// proposal and then keep same read and generate without carrier if needed") --
+// The read stays in this page and on the server, so the review screen can be opened again from
+// the download screen and the proposal generated again from it. Generate saves the screen's
+// edits and options first, every time.
+function backToReview() {
+    if (!extractedData || !sessionId) { showToast('No data available', 'error'); return; }
+    goToStep(2);
+    window.scrollTo(0, 0);
+}
+
+// An email drafted for an earlier version stays in the box when the proposal is generated
+// again. Say so: that draft may name carriers this version leaves off, or miss an edit.
+function noteEmailFromEarlierVersion() {
+    const status = document.getElementById('email-status');
+    const content = document.getElementById('email-content');
+    const body = document.getElementById('email-body');
+    if (!status || !content || !body || content.classList.contains('hidden') || !body.value.trim()) return;
+    status.textContent = 'This email was drafted before you generated again. Press Regenerate to redraft it for this version.';
+    status.classList.remove('hidden');
+}
 
 // -- Carrier names option --
 function hideCarriersOn() {
@@ -2318,9 +2343,15 @@ const EMAIL_CARRIER_LINES = [
     ['cyber', 'Cyber'],
 ];
 
+// Expiring carriers typed on the email panel, kept while the proposal is generated again
+let emailExpiringTyped = {};
+
 function renderEmailQuestions() {
     const box = document.getElementById('email-carriers');
     if (!box) return;
+    box.querySelectorAll('[data-exp-carrier]').forEach(el => {
+        emailExpiringTyped[el.getAttribute('data-exp-carrier')] = el.value || '';
+    });
     const covs = (extractedData && extractedData.coverages) || {};
     const rows = EMAIL_CARRIER_LINES.filter(p => covs[p[0]]);
     // carrier names are left off: the email names no carrier, expiring or proposed
@@ -2330,6 +2361,9 @@ function renderEmailQuestions() {
             <span style="min-width:140px;font-size:0.8rem;color:var(--gray-500);">${p[1]}</span>
             <input type="text" data-exp-carrier="${p[0]}" placeholder="expiring carrier" style="flex:1;padding:0.4rem 0.5rem;border:1px solid var(--gray-300);border-radius:var(--radius);font-size:0.85rem;">
         </div>`).join('');
+    box.querySelectorAll('[data-exp-carrier]').forEach(el => {
+        el.value = emailExpiringTyped[el.getAttribute('data-exp-carrier')] || '';
+    });
 }
 
 function collectEmailAnswers() {
