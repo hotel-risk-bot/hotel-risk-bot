@@ -1859,7 +1859,12 @@ def generate_doc(session_id):
     try:
         client_name = session["client_name"].replace(" ", "_").replace("/", "-")
         timestamp = datetime.now().strftime("%Y%m%d")
-        docx_filename = f"Proposal_{client_name}_{timestamp}.docx"
+        # A read can be generated more than once (Back to Review & Edit on the download screen),
+        # for instance with carrier names and then without. The version without them carries it
+        # in the file name, so the two downloads cannot be mistaken for each other.
+        import carrier_names
+        _name_tag = "_No_Carrier_Names" if carrier_names.is_on(session["extracted_data"]) else ""
+        docx_filename = f"Proposal_{client_name}_{timestamp}{_name_tag}.docx"
         docx_path = os.path.join(session["session_dir"], docx_filename)
 
         # Map web UI expiring premiums into the format the generator expects
