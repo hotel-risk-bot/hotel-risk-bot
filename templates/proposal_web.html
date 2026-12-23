@@ -2387,13 +2387,19 @@ function renderEmailExclusionCheck(d) {
     if (!box) return;
     const ctx = d.context || {};
     const lines = (ctx.coverages || []).filter(c => (c.key_exclusions || []).length);
-    if (!lines.length) { box.classList.add('hidden'); box.innerHTML = ''; return; }
+    // deductibles of other coverage parts printed in a liability quote's deductible table
+    // (employment practices, breach response, workplace violence, pollution) that the email
+    // does not state: say so, so their absence is not a surprise
+    const leftOut = (ctx.coverages || []).concat(ctx.optional_coverages || [])
+        .filter(c => (c.deductibles_left_out || []).length);
+    if (!lines.length && !leftOut.length) { box.classList.add('hidden'); box.innerHTML = ''; return; }
     const missing = d.missing_exclusions || [];
-    let html = `<div style="font-weight:600;margin-bottom:0.25rem;">Key exclusions called out in this email</div>`;
+    let html = lines.length ? `<div style="font-weight:600;margin-bottom:0.25rem;">Key exclusions called out in this email</div>` : '';
     // an exclusion that came from the highlights, not from the forms list, is marked
     html += lines.map(c => `<div><span style="color:var(--gray-600);">${escHtml(c.coverage)}:</span> ${c.key_exclusions.map(x =>
         escHtml(x) + ((c.stated_exclusions || []).includes(x) ? ' <em>(from your highlights)</em>' : '')).join('; ')}</div>`).join('');
     if (ctx.sublimit_note) html += `<div style="margin-top:0.25rem;font-style:italic;">${escHtml(ctx.sublimit_note)}</div>`;
+    html += leftOut.map(c => `<div style="margin-top:0.4rem;color:var(--gray-600);">Left out of the ${escHtml(c.coverage)} bullet (deductibles of other coverage parts on that quote): ${c.deductibles_left_out.map(escHtml).join('; ')}</div>`).join('');
     if (missing.length) {
         html += `<div style="margin-top:0.4rem;color:#ac1534;font-weight:600;">Not found in the draft, add before sending: ${missing.map(escHtml).join('; ')}</div>`;
         box.style.borderColor = '#ac1534'; box.style.background = '#fee2e2';

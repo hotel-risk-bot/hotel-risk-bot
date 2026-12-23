@@ -119,20 +119,123 @@ def _expiring_for(key, expiring, expiring_details):
     return 0.0
 
 
-def _deductibles(cov):
-    """Flatten a coverage's deductible schedule into 'label amount' strings."""
+def _deductible_rows(cov):
+    """A coverage's deductible schedule as (label, text) rows; text is what the email states."""
     out = []
     for d in (cov.get("deductibles") or []):
         if isinstance(d, dict):
             desc = str(d.get("description") or d.get("peril") or "").strip()
             amt = str(d.get("amount") or d.get("deductible") or "").strip()
             if desc and amt:
-                out.append(f"{desc}: {amt}")
+                out.append((desc, f"{desc}: {amt}"))
             elif amt:
-                out.append(amt)
+                out.append(("", amt))
         elif isinstance(d, str) and d.strip():
-            out.append(d.strip())
+            text = d.strip()
+            out.append((text.split(":", 1)[0] if ":" in text else text, text))
     return out
+
+
+def _deductibles(cov):
+    """Flatten a coverage's deductible schedule into 'label amount' strings."""
+    return [text for _, text in _deductible_rows(cov)]
+
+
+# ---------------------------------------------------------------------------
+# A General Liability bullet states the general liability deductible, not the deductibles of the
+# other coverage parts packaged in the same quote (Stefan, Dec 23 2026, Holiday Inn Ocala: "why
+# does it have waiting period under the liability section? i removed EPLI from coverages being
+# presented so it should have removed this section in email summary").
+#
+# A Southlake package prints one deductible table for the whole package: General Liability -
+# BIPD and, with it, Breach Response, Employment Practices Liability, Premises Pollution Legal
+# Liability, that part's "Business Interruption" and "Extra Expense" "Deductible Period" (3 Days)
+# and Workplace Violence. The email read the whole table out as the General Liability
+# deductibles, so the liability bullet carried an employment practices deductible after EPLI had
+# been removed from the proposal, and a three-day waiting period.
+#
+# A row whose label names another coverage part is left out of the General Liability bullet.
+# When that part is its own line in the proposal, taken out of this quote (premium_reconcile.py
+# marks it embedded_in / carved_from) and without a deductible of its own, the row is stated on
+# that line instead. Rows of the liability line itself stay: assault and battery, liquor, abuse,
+# employee benefits, hired and non-owned auto.
+# ---------------------------------------------------------------------------
+_PART_DEDUCTIBLES = (
+    # (part, the lines it can be in the proposal, what its deductible row is called)
+    ("Employment Practices Liability", ("epli",),
+     re.compile(r"employment[\s\-]*(?:related[\s\-]*)?practices?|\bepli?\b", re.I)),
+    ("Breach Response / Cyber", ("cyber",),
+     re.compile(r"breach\s+response|\bcyber|data\s+(?:breach|(?:&|and)\s+network)|network\s+security"
+                r"|privacy\s+(?:liability|breach|event)", re.I)),
+    ("Workplace Violence", ("workplace_violence",),
+     re.compile(r"workplace\s+violence", re.I)),
+    ("Pollution Legal Liability", ("environmental", "pollution", "pollution_liability"),
+     re.compile(r"pollution\s+legal\s+liability|pollution\s+condition|professional\s+legal\s+liability"
+                r"|professional\s+loss", re.I)),
+    # a liability policy has no time element of its own: a waiting or deductible period in its
+    # deductible table belongs to one of the parts above
+    ("Business Interruption / Extra Expense", (),
+     re.compile(r"business\s+(?:interruption|income)|extra\s+expense|(?:deductible|waiting)\s+period", re.I)),
+)
+_GL_OWN_ROW_RE = re.compile(r"general\s+liability|bodily\s+injury|property\s+damage|\bbi\s*(?:/|&|and)?\s*pd\b", re.I)
+_ALT_KEY_RE = re.compile(r"_alt_\d+$")
+
+
+def _base_line(key):
+    return _ALT_KEY_RE.sub("", str(key or ""))
+
+
+def _other_part(label):
+    """The packaged coverage part a liability deductible row belongs to, or None when the row is
+    the liability line's own (or says nothing about what it is for)."""
+    label = str(label or "")
+    if not label.strip() or _GL_OWN_ROW_RE.search(label):
+        return None
+    for part in _PART_DEDUCTIBLES:
+        if part[2].search(label):
+            return part
+    return None
+
+
+def _line_deductibles(key, cov):
+    """(own, others) for one line. own: the rows the line's bullet states. others: on a General
+    Liability line, the rows of other coverage parts as (part name, line keys, label, text)."""
+    rows = _deductible_rows(cov)
+    if _base_line(key) != "general_liability":
+        return [text for _, text in rows], []
+    own, others = [], []
+    for label, text in rows:
+        part = _other_part(label)
+        if part:
+            others.append((part[0], part[1], label, text))
+        else:
+            own.append(text)
+    return own, others
+
+
+def _place_part_deductibles(lines, coverages, part_rows):
+    """Give each packaged part's deductible row to that part's own line when the proposal has one
+    that came out of the same quote and states no deductible itself. What is stated on no line is
+    listed on the liability entry as deductibles_left_out, so the screen can say so."""
+    by_key = {e["_key"]: e for e in lines}
+    had_own = {k: bool(e.get("deductibles")) for k, e in by_key.items()}
+    for host_key, others in part_rows:
+        host = by_key.get(host_key)
+        left = []
+        for part_name, part_keys, label, text in others:
+            target = None
+            for k, e in by_key.items():
+                cov = coverages.get(k) if isinstance(coverages.get(k), dict) else {}
+                if (_base_line(k) in part_keys and not had_own.get(k)
+                        and host_key in (cov.get("embedded_in"), cov.get("carved_from"))):
+                    target = e
+                    break
+            if target is not None:
+                target["deductibles"].append(text)
+            else:
+                left.append(label or part_name)
+        if host is not None and left:
+            host["deductibles_left_out"] = left
 
 
 # ---------------------------------------------------------------------------
@@ -759,6 +862,7 @@ def build_email_context(data, answers=None):
     has_expiring = bool(expiring or expiring_details)
 
     lines, optional_lines = [], []
+    part_rows = []          # (liability line, deductible rows of other coverage parts in its table)
     total_proposed = 0.0
     total_expiring = 0.0
     # "Remove carrier names" is ticked for this proposal (carrier_names.py): the email names no
@@ -787,6 +891,9 @@ def build_email_context(data, answers=None):
                                        _x_n + 1)
         proposed = _num(cov.get("total_premium")) or _num(cov.get("premium"))
         exp = _expiring_for(key, expiring, expiring_details) if has_expiring else 0.0
+        # a General Liability bullet states its own deductible, not those of the other coverage
+        # parts printed in the same table (see _PART_DEDUCTIBLES)
+        _own_deductibles, _part_deductibles = _line_deductibles(key, cov)
 
         entry = {
             "_rank": _line_rank(key),
@@ -796,7 +903,7 @@ def build_email_context(data, answers=None):
             "carrier": "" if _no_names else
                        (_proper_case(_short_carrier(_clean_carrier_name(cov.get("carrier", "")))) or "TBD"),
             "key_limit": _key_limit(cov),
-            "deductibles": _deductibles(cov),
+            "deductibles": _own_deductibles,
             "key_exclusions": _key_exclusions(cov, key),
             "expiring_carrier": "" if _no_names else _proper_case(_short_carrier(expiring_carriers.get(key) or "")),
             "proposed_premium": fmt_currency_cents(proposed) if proposed else "",
@@ -813,10 +920,14 @@ def build_email_context(data, answers=None):
 
         if cov.get("optional"):
             optional_lines.append(entry)
+            if _part_deductibles:
+                entry["deductibles_left_out"] = [label or part for part, _, label, _ in _part_deductibles]
         else:
             lines.append(entry)
             total_proposed += proposed
             total_expiring += exp
+            if _part_deductibles:
+                part_rows.append((key, _part_deductibles))
 
     totals = {
         "proposed": fmt_currency_cents(total_proposed) if total_proposed else "",
@@ -833,6 +944,7 @@ def build_email_context(data, answers=None):
 
     lines.sort(key=lambda e: e["_rank"])
     optional_lines.sort(key=lambda e: e["_rank"])
+    _place_part_deductibles(lines, coverages, part_rows)
 
     not_quoted = [c["coverage"] for c in optional_lines if not c["proposed_premium"]]
     optional_lines = [c for c in optional_lines if c["proposed_premium"]]
